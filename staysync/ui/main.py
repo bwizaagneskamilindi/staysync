@@ -7,7 +7,7 @@ anything.
 """
 from workpeg.ui import (
     App, Router, Route, Shell, State, Store, Padding, Button, Authenticated,
-    cookie, navigate, reload, workpeg,
+    Theme, cookie, navigate, reload, workpeg,
 )
 
 from app_shell import AppShell
@@ -16,7 +16,10 @@ from pages.home import HomePage
 from pages.customers import CustomersPage
 from pages.customer import CustomerPage
 from pages.not_found import NotFoundPage
-from pages.bookings import BookingsPage
+from pages.rooms import RoomsPage
+from pages.calendar import CalendarPage
+from pages.integrations import IntegrationsPage
+from pages.reservations import ReservationsPage
 
 class Landing(App):
     """The bare "/": open the person's last business, or their first."""
@@ -65,13 +68,28 @@ class Landing(App):
 
 
 class Main(Router):
-    # page_title is written by each page and shown in the Scaffold's top bar.
-    store = Store(business="", page_title="")
+    # page_title is written by each page and shown in the Scaffold's top bar. The prefill_* and open_reservation
+    # values carry a hand-off from Calendar/Rooms to the Reservations page;
+    # Reservations reads and clears them on arrival.
+    store = Store(business="", page_title="", prefill_room="",
+                  prefill_check_in="", open_reservation="")
+    # StaySync brand, from the Stitch design. A Theme value is used in light
+    # and dark alike, so only brand values are set here: teal with white text
+    # passes contrast on both. Page, surface and border colours stay
+    # Pegment's own, which already follow dark mode.
+    fonts = ["https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"]
+    theme = Theme(primary="#0F766E", primary_fg="#FFFFFF", radius="8px",
+                  font="'Inter', sans-serif")
     routes = [
         Route("/", Landing),
         Shell(AppShell, "/b/[business_id]", [
             Route("/", HomePage),
-            Route("/bookings", BookingsPage),
+            Route("/reservations", ReservationsPage),
+            Route("/calendar", CalendarPage),
+            Route("/rooms", RoomsPage),
+            Route("/integrations", IntegrationsPage),
+            # Old links to the former Bookings page land on Rooms.
+            Route("/bookings", RoomsPage),
             Route("/customers", CustomersPage),
             Route("/customers/[customer_id]", CustomerPage),
         ]),

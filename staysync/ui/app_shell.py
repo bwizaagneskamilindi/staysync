@@ -14,12 +14,14 @@ class AppShell(Shell):
     def build(self):
         return Scaffold(
             NavSection(
-                "Sales",
-                NavItem("Customers", biz_url("/customers"), icon="users"),
-            ),
-            NavSection(
-                "Operations",
-                NavItem("Bookings", biz_url("/bookings"), icon="calendar"),
+                "Front desk",
+                NavItem("Reservations", biz_url("/reservations"),
+                        icon="clipboard-list"),
+                NavItem("Calendar", biz_url("/calendar"),
+                        icon="calendar-month"),
+                NavItem("Rooms", biz_url("/rooms"), icon="door"),
+                NavItem("Integrations", biz_url("/integrations"),
+                        icon="plug-connected"),
             ),
             fixed=NavFixed(NavItem("Home", biz_url("/"), icon="home")),
             top_nav=Text(store.page_title, weight="semibold"),

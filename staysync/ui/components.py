@@ -5,8 +5,8 @@ copies a style dict. Each one is built from the SDK's own widgets, variants
 and tokens: change the look by changing a variant, not by adding style=.
 """
 from workpeg.ui import (
-    Component, Center, Column, Container, Expanded, Icon, Row, Spinner, Tag,
-    Text,
+    Button, Component, Center, Column, Container, Divider, Expanded, Icon,
+    Row, Spacer, Spinner, Tag, Text,
 )
 
 
@@ -123,3 +123,130 @@ class BookingStatusTag(Component):
             return Tag("Active", tone="success", dot=True)
         else:
             return Tag("Inactive", tone="neutral", dot=True)
+
+
+class ReservationStatusTag(Component):
+    """A reservation's status. Pending, confirmed and checked in hold the
+    room; cancelled does not. A status a future connector sends that we do
+    not know yet is still shown, as plain neutral text."""
+
+    def __init__(self, status):
+        self.status = status
+
+    def build(self):
+        if self.status == "pending":
+            return Tag("Pending", tone="warning", dot=True)
+        elif self.status == "confirmed":
+            return Tag("Confirmed", tone="success", dot=True)
+        elif self.status == "checked_in":
+            return Tag("Checked in", tone="info", dot=True)
+        elif self.status == "cancelled":
+            return Tag("Cancelled", tone="neutral", dot=True)
+        else:
+            return Tag(self.status, tone="neutral")
+
+
+class SourceTag(Component):
+    """Where a reservation came from. Unknown sources from future
+    connectors show their own name with a neutral icon."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def build(self):
+        if self.source == "phone":
+            return Tag("Phone", icon="phone", fill="outline")
+        elif self.source == "whatsapp":
+            return Tag("WhatsApp", icon="brand-whatsapp", fill="outline")
+        elif self.source == "walk_in":
+            return Tag("Walk-in", icon="door", fill="outline")
+        elif self.source == "booking_com":
+            return Tag("Booking.com", icon="world", fill="outline")
+        elif self.source == "airbnb":
+            return Tag("Airbnb", icon="world", fill="outline")
+        else:
+            return Tag(self.source, icon="world", fill="outline")
+
+
+class Notice(Component):
+    """An inline message inside a form or panel, coloured only by tokens.
+    tone is "critical" or "neutral". role="status" lets screen readers
+    announce it."""
+
+    def __init__(self, tone, icon, message):
+        self.tone = tone
+        self.icon = icon
+        self.message = message
+
+    def build(self):
+        if self.tone == "neutral":
+            return Container(
+                Row(
+                    Icon(self.icon, size=20),
+                    Expanded(Text(self.message, variant="muted")),
+                    gap=8, align="start",
+                ),
+                role="status", padding=16,
+                style={
+                    "background": "var(--color-surface-sunken)",
+                    "border": "1px solid var(--color-border-subtle)",
+                    "borderRadius": "var(--radius)",
+                },
+            )
+        else:
+            return Container(
+                Row(
+                    Icon(self.icon, size=20),
+                    Expanded(Text(self.message)),
+                    gap=8, align="start",
+                ),
+                role="status", padding=16,
+                style={
+                    "background": "var(--color-critical-bg)",
+                    "border": "1px solid var(--color-critical-border)",
+                    "borderRadius": "var(--radius)",
+                    "color": "var(--color-critical-text)",
+                },
+            )
+
+
+class ChannelCard(Component):
+    """One booking channel and what it will do. The Connect button stays
+    disabled until that channel's adapter is live."""
+
+    def __init__(self, icon, name, status, detail):
+        self.icon = icon
+        self.name = name
+        self.status = status
+        self.detail = detail
+
+    def build(self):
+        return Container(
+            Column(
+                Row(
+                    # The channel's icon on a small sunken tile.
+                    Container(
+                        Icon(self.icon, size=20),
+                        padding=8,
+                        style={"background": "var(--color-surface-sunken)",
+                               "border": "1px solid var(--color-border-subtle)",
+                               "borderRadius": "var(--radius)"},
+                    ),
+                    Expanded(Text(self.name, variant="heading")),
+                    Tag(self.status, tone="neutral"),
+                    gap=16, align="center",
+                ),
+                Text(self.detail, variant="muted"),
+                Divider(),
+                Row(
+                    Spacer(),
+                    Button("Connect", variant="outline-gray", size="sm",
+                           disabled=True,
+                           aria_label="Connect " + self.name
+                           + " (not available yet)"),
+                    gap=8, align="center",
+                ),
+                gap=16,
+            ),
+            variant="card", padding=24,
+        )
