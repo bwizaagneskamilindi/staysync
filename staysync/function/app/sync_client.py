@@ -7,7 +7,7 @@ from workpeg import vault
 
 # Set this once the shared service has a public HTTPS address. Keeping the
 # address here makes the backend route explicit without exposing a secret.
-SYNC_SERVICE_URL = ""
+SYNC_SERVICE_URL = "https://staysync-0ikj.onrender.com"
 SIGNING_LABEL = "staysync-bookings-v1"
 
 

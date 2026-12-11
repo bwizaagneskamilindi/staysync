@@ -12,10 +12,13 @@ def main():
     schema_path = Path(__file__).with_name("schema.sql")
     # The file contains only DDL statements, so applying each statement
     # separately works with managed Postgres services that disable multi-query.
-    # A session lock prevents two API replicas from racing first-start DDL.
+    # A transaction-scoped lock prevents two API replicas from racing the
+    # first-start DDL. It also works with Neon/PgBouncer transaction pooling.
     statements = schema_path.read_text(encoding="utf-8").split(";")
     with psycopg.connect(database_url) as connection:
-        connection.execute("SELECT pg_advisory_lock(hashtext('staysync-schema'))")
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('staysync-schema'))"
+        )
         for statement in statements:
             if statement.strip():
                 connection.execute(statement)
