@@ -836,7 +836,7 @@ class ReservationsPage(App):
                 Column(self.form_notice(), visible=self.form_error != ""),
                 Row(
                     Expanded(Column(
-                        Text("Guest", variant="heading"),
+                        Text("Guest", variant="label"),
                         self.name_field(),
                         self.phone_field(),
                         self.source_field(),
@@ -844,7 +844,7 @@ class ReservationsPage(App):
                     )),
                     Divider(vertical=True),
                     Expanded(Column(
-                        Text("Stay", variant="heading"),
+                        Text("Stay", variant="label"),
                         self.room_field(),
                         self.date_fields(),
                         Text(self.nights_text, variant="caption",
@@ -998,9 +998,9 @@ class ReservationsPage(App):
                     ),
                 ),
                 self.list_view(),
-                Modal(self.form(), open=self.adding, on_close=self.close_form,
+                Modal(Container(self.form(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, black)"}), open=self.adding, on_close=self.close_form,
                       title="New reservation", width=880),
-                Modal(self.detail_body(), open=self.detail_open,
+                Modal(Container(self.detail_body(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, black)"}), open=self.detail_open,
                       on_close=self.close_detail, title="Reservation",
                       width=560),
                 gap=24,

@@ -3,14 +3,16 @@
   "page": {
     "app_name": "Main",
     "chrome_source": "auto",
-    "fonts": null,
+    "fonts": [
+      "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+    ],
     "icons_href": "/icons.css",
-    "icons_ver": "9d75225e",
+    "icons_ver": "0bb389f3",
     "peg_namespace": "staysync",
     "uses_chrome": true,
     "uses_icons": true,
     "uses_rtc": false,
-    "ver": "abb6dfe0"
+    "ver": "ccb7016e"
   },
   "sdk": "0.175.0"
 }

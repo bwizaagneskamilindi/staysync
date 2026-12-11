@@ -489,7 +489,7 @@ class RoomsPage(App):
                 self.room_list(),
                 Text("Upcoming stays count the most recent reservations "
                      "loaded.", variant="caption", visible=self.full),
-                Modal(self.confirm_body(), open=self.confirming,
+                Modal(Container(self.confirm_body(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, black)"}), open=self.confirming,
                       on_close=self.keep_active,
                       title="Deactivate this room?",
                       width=480),

@@ -665,7 +665,7 @@ class CalendarPage(App):
                     ),
                 ),
                 self.body(),
-                Modal(self.stay_view(), open=self.stay_open,
+                Modal(Container(self.stay_view(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, black)"}), open=self.stay_open,
                       on_close=self.close_stay, title="Reservation", width=520),
                 gap=24,
             ), all=24)
