@@ -17,6 +17,7 @@ from pages.customers import CustomersPage
 from pages.customer import CustomerPage
 from pages.not_found import NotFoundPage
 from pages.bookings import BookingsPage
+from pages.reservations import ReservationsPage
 
 class Landing(App):
     """The bare "/": open the person's last business, or their first."""
@@ -71,6 +72,7 @@ class Main(Router):
         Route("/", Landing),
         Shell(AppShell, "/b/[business_id]", [
             Route("/", HomePage),
+            Route("/reservations", ReservationsPage),
             Route("/bookings", BookingsPage),
             Route("/customers", CustomersPage),
             Route("/customers/[customer_id]", CustomerPage),

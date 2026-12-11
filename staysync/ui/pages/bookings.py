@@ -5,7 +5,10 @@ from workpeg.ui import (
     set_title, required,
 )
 
-from components import EmptyState, ErrorState, LoadingState, PageHeader, StatusTag
+from components import (
+    BookingStatusTag, EmptyState, ErrorState, LoadingState, PageHeader,
+    ReservationStatusTag,
+)
 
 
 class BookingsPage(App):
@@ -338,10 +341,10 @@ class BookingsPage(App):
             return Padding(Column(
                 PageHeader("Bookings", "Manage rooms and record reservations made by phone or other sources.", Button("New reservation", icon="plus", on_click=self.open_reservation, visible=len(self.room_rows) > 0)),
                 Row(Text("Rooms", variant="heading"), Spacer(), Button("Add room", variant="outline-gray", icon="plus", on_click=self.open_room), align="center"),
-                *[Row(Text(row.get("data", {}).get("code", ""), weight="semibold"), Text(row.get("data", {}).get("name", "")), Spacer(), StatusTag("active" if row.get("data", {}).get("active", False) else "inactive"), self.room_action(row), gap=12) for row in self.room_rows],
+                *[Row(Text(row.get("data", {}).get("code", ""), weight="semibold"), Text(row.get("data", {}).get("name", "")), Spacer(), BookingStatusTag("active" if row.get("data", {}).get("active", False) else "inactive"), self.room_action(row), gap=12) for row in self.room_rows],
                 Text("Reservations", variant="heading"),
                 EmptyState("calendar", "No reservations yet", "Add a manual reservation when a guest books by phone.", Button("New reservation", icon="plus", on_click=self.open_reservation)) if not self.reservation_rows else Column(*[
-                    Row(Column(Text(row.get("data", {}).get("guest_name", ""), weight="semibold"), Text(self.room_label(row.get("data", {}).get("room_id", "")), variant="muted"), Text(row.get("data", {}).get("check_in", "") + " → " + row.get("data", {}).get("check_out", ""), variant="caption")), Spacer(), StatusTag(row.get("data", {}).get("status", "confirmed")), Button("Cancel", variant="outline-gray", on_click=lambda: self.ask_cancel(row.get("id")), visible=row.get("data", {}).get("status", "confirmed") != "cancelled"), gap=12)
+                    Row(Column(Text(row.get("data", {}).get("guest_name", ""), weight="semibold"), Text(self.room_label(row.get("data", {}).get("room_id", "")), variant="muted"), Text(row.get("data", {}).get("check_in", "") + " → " + row.get("data", {}).get("check_out", ""), variant="caption")), Spacer(), ReservationStatusTag(row.get("data", {}).get("status", "confirmed")), Button("Cancel", variant="outline-gray", on_click=lambda: self.ask_cancel(row.get("id")), visible=row.get("data", {}).get("status", "confirmed") != "cancelled"), gap=12)
                     for row in self.reservation_rows], gap=12),
                 Modal(self.room_form(), open=self.adding_room, on_close=self.close_room, title="Add room"),
                 Modal(self.reservation_form(), open=self.adding_reservation, on_close=self.close_reservation, title="New reservation"),
