@@ -5,8 +5,8 @@ copies a style dict. Each one is built from the SDK's own widgets, variants
 and tokens: change the look by changing a variant, not by adding style=.
 """
 from workpeg.ui import (
-    Component, Center, Column, Container, Expanded, Icon, Row, Spinner, Tag,
-    Text,
+    Button, Component, Center, Column, Container, Divider, Expanded, Icon,
+    Row, Spacer, Spinner, Tag, Text,
 )
 
 
@@ -208,3 +208,45 @@ class Notice(Component):
                     "color": "var(--color-critical-text)",
                 },
             )
+
+
+class ChannelCard(Component):
+    """One booking channel and what it will do. The Connect button stays
+    disabled until that channel's adapter is live."""
+
+    def __init__(self, icon, name, status, detail):
+        self.icon = icon
+        self.name = name
+        self.status = status
+        self.detail = detail
+
+    def build(self):
+        return Container(
+            Column(
+                Row(
+                    # The channel's icon on a small sunken tile.
+                    Container(
+                        Icon(self.icon, size=20),
+                        padding=8,
+                        style={"background": "var(--color-surface-sunken)",
+                               "border": "1px solid var(--color-border-subtle)",
+                               "borderRadius": "var(--radius)"},
+                    ),
+                    Expanded(Text(self.name, variant="heading")),
+                    Tag(self.status, tone="neutral"),
+                    gap=16, align="center",
+                ),
+                Text(self.detail, variant="muted"),
+                Divider(),
+                Row(
+                    Spacer(),
+                    Button("Connect", variant="outline-gray", size="sm",
+                           disabled=True,
+                           aria_label="Connect " + self.name
+                           + " (not available yet)"),
+                    gap=8, align="center",
+                ),
+                gap=16,
+            ),
+            variant="card", padding=24,
+        )

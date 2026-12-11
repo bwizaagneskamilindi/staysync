@@ -9,8 +9,8 @@ from workpeg.ui import (
     App, State, Padding, Column, Row, Wrap, Spacer, Expanded, Container,
     Divider, Text, Button, Menu, Modal, Input, TextInput, DateInput, Select,
     ToggleGroup, ToggleButton, Table, TableHeader, TableRow, TableCell, Tag,
-    dates, navigate, biz_url, on_table_change, set_title, store, toast,
-    viewport, workpeg,
+    dates, navigate, biz_url, on_table_change, query, set_title, store,
+    toast, viewport, workpeg,
 )
 
 from components import (
@@ -43,7 +43,7 @@ class ReservationsPage(App):
     error = State("")
 
     # Filters
-    query = State("")
+    search_text = State("")
     status_filter = State("all")
     source_filter = State("all")
     room_filter = State("all")
@@ -78,15 +78,53 @@ class ReservationsPage(App):
         "external_id": "", "key": "", "added_label": "", "search": "",
     })
     nights_text = State("")
+    open_new = State(False)
+    prefill_room = State("")
+    prefill_check_in = State("")
+    open_id = State("")
     confirming = State(False)
     cancelling = State(False)
 
     async def on_mount(self):
         # Listen before the first await, so a page left mid-load stops it.
         on_table_change(self.changed)
+        # Read the URL before any await: Rooms and Calendar link here with ?new=1
+        # to open the form straight away.
+        self.open_new = query.new == "1"
+        # A hand-off from Calendar: the room and day to book, or a stay to
+        # open. Read once, then cleared so it never applies twice.
+        self.prefill_room = store.prefill_room
+        self.prefill_check_in = store.prefill_check_in
+        self.open_id = store.open_reservation
+        store.prefill_room = ""
+        store.prefill_check_in = ""
+        store.open_reservation = ""
         store.page_title = "Reservations"
         set_title("Reservations")
         await self.load()
+        if self.reservations_table and self.error == "":
+            if self.open_new:
+                self.open_new = False
+                self.open_form()
+                self.apply_prefill()
+            elif self.open_id != "":
+                item = next((it for it in self.items
+                             if str(it["id"]) == self.open_id), None)
+                if item is not None:
+                    self.open_detail(item)
+                else:
+                    toast("That reservation isn't in the loaded list. Use "
+                          "Load more or search for the guest.", kind="info")
+
+    def apply_prefill(self):
+        if (self.prefill_room != ""
+                and any(o["value"] == self.prefill_room
+                        for o in self.room_options)):
+            self.room_id = self.prefill_room
+        if self.prefill_check_in != "":
+            self.check_in = self.prefill_check_in
+            self.check_out = dates.add_days(self.prefill_check_in, 1)
+            self.update_nights()
 
     # ---- Reading -----------------------------------------------------
 
@@ -260,7 +298,7 @@ class ReservationsPage(App):
         return True
 
     def apply_filters(self):
-        q = self.query.strip().lower()
+        q = self.search_text.strip().lower()
         self.shown = [it for it in self.items if self.matches(it, q)]
         self.filtered = (q != "" or self.status_filter != "all"
                          or self.source_filter != "all"
@@ -269,7 +307,7 @@ class ReservationsPage(App):
                          or (self.to_date is not None and self.to_date != ""))
 
     def set_query(self, value):
-        self.query = value
+        self.search_text = value
         self.apply_filters()
 
     def set_status_filter(self, value):
@@ -293,7 +331,7 @@ class ReservationsPage(App):
         self.apply_filters()
 
     def clear_filters(self):
-        self.query = ""
+        self.search_text = ""
         self.status_filter = "all"
         self.source_filter = "all"
         self.room_filter = "all"
@@ -466,7 +504,7 @@ class ReservationsPage(App):
             await self.changed({})
 
     def go_setup(self):
-        navigate(biz_url("/bookings"))
+        navigate(biz_url("/rooms"))
 
     # ---- Pieces ------------------------------------------------------
     # Widget helpers are inlined by the compiler, so they take only plain
@@ -475,7 +513,7 @@ class ReservationsPage(App):
     def filters(self):
         return Wrap(
             Container(
-                Input(TextInput(value=self.query, on_change=self.set_query,
+                Input(TextInput(value=self.search_text, on_change=self.set_query,
                                 type="search",
                                 placeholder="Guest name or phone",
                                 aria_label="Search reservations"),
@@ -686,7 +724,7 @@ class ReservationsPage(App):
             return Select(options=self.room_options, value=self.room_id,
                           on_change=self.set_room_id, label="Room",
                           placeholder="No active rooms",
-                          hint="Add or reactivate a room under Bookings first.")
+                          hint="Add or reactivate a room under Rooms first.")
         else:
             return Select(options=self.room_options, value=self.room_id,
                           on_change=self.set_room_id, label="Room", search=True,
@@ -699,12 +737,12 @@ class ReservationsPage(App):
                 Container(DateInput(value=self.check_in,
                                     on_change=self.set_check_in,
                                     label="Check-in", status="error"),
-                          width=200, style={"@compact": {"width": "100%"}}),
+                          width=180, style={"@compact": {"width": "100%"}}),
                 Container(DateInput(value=self.check_out,
                                     on_change=self.set_check_out,
                                     label="Check-out", status="error",
                                     message=self.dates_error),
-                          width=200, style={"@compact": {"width": "100%"}}),
+                          width=180, style={"@compact": {"width": "100%"}}),
                 spacing=16, run_spacing=16,
             )
         elif self.conflict:
@@ -712,11 +750,11 @@ class ReservationsPage(App):
                 Container(DateInput(value=self.check_in,
                                     on_change=self.set_check_in,
                                     label="Check-in", status="error"),
-                          width=200, style={"@compact": {"width": "100%"}}),
+                          width=180, style={"@compact": {"width": "100%"}}),
                 Container(DateInput(value=self.check_out,
                                     on_change=self.set_check_out,
                                     label="Check-out", status="error"),
-                          width=200, style={"@compact": {"width": "100%"}}),
+                          width=180, style={"@compact": {"width": "100%"}}),
                 spacing=16, run_spacing=16,
             )
         else:
@@ -724,12 +762,12 @@ class ReservationsPage(App):
                 Container(DateInput(value=self.check_in,
                                     on_change=self.set_check_in,
                                     label="Check-in"),
-                          width=200, style={"@compact": {"width": "100%"}}),
+                          width=180, style={"@compact": {"width": "100%"}}),
                 Container(DateInput(value=self.check_out,
                                     on_change=self.set_check_out,
                                     label="Check-out",
                                     hint="The guest leaves that morning."),
-                          width=200, style={"@compact": {"width": "100%"}}),
+                          width=180, style={"@compact": {"width": "100%"}}),
                 spacing=16, run_spacing=16,
             )
 
@@ -750,37 +788,75 @@ class ReservationsPage(App):
         else:
             return Button("Save reservation", icon="check", on_click=self.save)
 
-    def form(self):
+    def phone_field(self):
+        return Input(TextInput(value=self.guest_phone,
+                               on_change=self.set_guest_phone, type="tel",
+                               placeholder="+250 …", autocomplete="tel"),
+                     label="Guest phone", hint="Optional")
+
+    def source_field(self):
         return Column(
-            Column(self.form_notice(), visible=self.form_error != ""),
-            self.name_field(),
-            Input(TextInput(value=self.guest_phone,
-                            on_change=self.set_guest_phone, type="tel",
-                            placeholder="+250 …", autocomplete="tel"),
-                  label="Guest phone", hint="Optional"),
-            self.room_field(),
-            self.date_fields(),
-            Text(self.nights_text, variant="caption",
-                 visible=self.nights_text != ""),
-            Column(
-                Text("Source", variant="label"),
-                ToggleGroup(
-                    ToggleButton(Text("Phone"), value="phone"),
-                    ToggleButton(Text("WhatsApp"), value="whatsapp"),
-                    value=self.source, on_change=self.set_source,
-                    label="Booking source",
-                ),
-                gap=8,
+            Text("Source", variant="label"),
+            ToggleGroup(
+                ToggleButton(Text("Phone"), value="phone"),
+                ToggleButton(Text("WhatsApp"), value="whatsapp"),
+                value=self.source, on_change=self.set_source,
+                label="Booking source",
             ),
-            Divider(),
-            Row(
-                Spacer(),
-                Button("Cancel", variant="outline-gray", on_click=self.close_form),
-                self.save_button(),
-                gap=8,
-            ),
-            gap=16,
+            gap=8,
         )
+
+    def form_footer(self):
+        return Row(
+            Spacer(),
+            Button("Cancel", variant="outline-gray", on_click=self.close_form),
+            self.save_button(),
+            gap=8,
+        )
+
+    def form(self):
+        if viewport.compact:
+            # Phone: one column, in the order a receptionist asks on a call.
+            return Column(
+                Column(self.form_notice(), visible=self.form_error != ""),
+                self.name_field(),
+                self.phone_field(),
+                self.room_field(),
+                self.date_fields(),
+                Text(self.nights_text, variant="caption",
+                     visible=self.nights_text != ""),
+                self.source_field(),
+                Divider(),
+                self.form_footer(),
+                gap=16,
+            )
+        else:
+            # Tablet and desktop: the guest on the left, the stay on the right.
+            return Column(
+                Column(self.form_notice(), visible=self.form_error != ""),
+                Row(
+                    Expanded(Column(
+                        Text("Guest", variant="heading"),
+                        self.name_field(),
+                        self.phone_field(),
+                        self.source_field(),
+                        gap=16,
+                    )),
+                    Divider(vertical=True),
+                    Expanded(Column(
+                        Text("Stay", variant="heading"),
+                        self.room_field(),
+                        self.date_fields(),
+                        Text(self.nights_text, variant="caption",
+                             visible=self.nights_text != ""),
+                        gap=16,
+                    )),
+                    gap=24, align="start",
+                ),
+                Divider(),
+                self.form_footer(),
+                gap=16,
+            )
 
     # ---- Detail panel ------------------------------------------------
 
@@ -902,9 +978,8 @@ class ReservationsPage(App):
         elif not self.rooms_table or not self.reservations_table:
             return Padding(EmptyState(
                 "calendar", "Reservations aren't set up here yet",
-                "Set up the room list and reservations table under Bookings, "
-                "or ask an owner for access.",
-                Button("Go to Bookings set-up", icon="arrow-right",
+                "Set up StaySync under Rooms, or ask an owner for access.",
+                Button("Go to Rooms", icon="arrow-right",
                        on_click=self.go_setup)), all=24)
         else:
             return Padding(Column(
@@ -924,7 +999,7 @@ class ReservationsPage(App):
                 ),
                 self.list_view(),
                 Modal(self.form(), open=self.adding, on_close=self.close_form,
-                      title="New reservation", width=560),
+                      title="New reservation", width=880),
                 Modal(self.detail_body(), open=self.detail_open,
                       on_close=self.close_detail, title="Reservation",
                       width=560),
