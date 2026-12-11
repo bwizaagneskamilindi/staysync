@@ -4,8 +4,8 @@ Expedia, Hotels.com, Vrbo and the rest.
 A connection is two links. The site's own calendar link comes in, so
 StaySync sees every booking made there. StaySync's link goes out, pasted
 into the site's "import calendar", so the site blocks the nights booked
-anywhere else. The save hook registers the connection with the sync
-service and writes that outgoing link onto the row."""
+anywhere else. The post-save hook registers the connection with the sync
+service after the save and writes that outgoing link onto the row."""
 from workpeg.ui import (
     App, State, Padding, Column, Row, Spacer, Container, Text, Button, Code,
     Table, TableHeader, TableRow, TableCell, Tag, Modal, Input, TextInput,
@@ -61,9 +61,9 @@ class ChannelsPage(App):
                 self.rows = await workpeg.get_rows(self.table, limit=LIMIT)
                 self.room_rows = await workpeg.get_rows(self.rooms_t, limit=LIMIT)
                 self.room_options = [
-                    {"value": r["data"].get("room_key", ""),
+                    {"value": f"{r['id']}",
                      "label": r["data"]["code"] + " · " + r["data"]["name"]}
-                    for r in self.room_rows if r["data"].get("room_key", "") != ""]
+                    for r in self.room_rows]
             self.error = ""
         except Exception as e:
             self.error = e.message
@@ -112,7 +112,7 @@ class ChannelsPage(App):
         if self.room_error != "" or self.url_error != "":
             return
         room = next((r for r in self.room_rows
-                     if r["data"].get("room_key", "") == self.room_key), None)
+                     if f"{r['id']}" == self.room_key), None)
         self.saving = True
         self.form_error = ""
         try:
@@ -209,7 +209,7 @@ class ChannelsPage(App):
                         TableCell(Text(r["data"].get("room_code", ""), weight="semibold")),
                         TableCell(SourceTag(r["data"]["source"])),
                         TableCell(self.state_tag(r)),
-                        TableCell(Code(r["data"].get("export_url", ""), copyable=True)),
+                        TableCell(self.link_cell(r)),
                         TableCell(self.toggle_button(r), align="end"),
                     ) for r in self.rows],
                     search="Search booking sites",
@@ -222,6 +222,12 @@ class ChannelsPage(App):
                 self.howto(),
                 gap=24,
             )
+
+    def link_cell(self, row):
+        if row["data"].get("export_url", "") != "":
+            return Code(row["data"]["export_url"], copyable=True)
+        else:
+            return Text("StaySync is preparing this link...", variant="muted")
 
     def state_tag(self, row):
         if row["data"].get("active", True):

@@ -2,7 +2,8 @@
 house, where bookings come from, and what needs someone's attention
 (double bookings, and changes a booking site made that the desk has not
 applied yet). It also sets StaySync up in a business: one button creates
-the four tables, each with the save hook that guards availability."""
+the four tables, three of them with the post-save hook that tells the sync
+service what changed."""
 from workpeg.ui import (
     App, State, Padding, Column, Row, Wrap, Container, Expanded, Spacer,
     Text, Button, Icon, ListTile, Progress, Divider, biz_url, dates, navigate,
@@ -16,6 +17,8 @@ from components import (
 
 # The function in function/app/main.py, as Workpeg names a peg's hook:
 # custom.<namespace>:<version>. It must match the version Workpeg installed.
+# It runs after a save (post-save), so it never blocks one: the pages check
+# a room is free before they save.
 HOOK = "custom.staysync:1"
 LIMIT = 300
 
@@ -196,7 +199,7 @@ class DashboardPage(App):
                 await workpeg.create_table({
                     "name": "Rooms", "namespace": "staysync_rooms",
                     "alias": "rooms", "permission": "760",
-                    "pre_save_hook": HOOK,
+                    "post_save_hook": HOOK,
                     "columns": [
                         {"id": "code", "name": "Room number", "type": "text",
                          "position": 1000, "required": True},
@@ -206,15 +209,13 @@ class DashboardPage(App):
                          "position": 3000},
                         {"id": "active", "name": "Open for bookings",
                          "type": "boolean", "position": 4000},
-                        {"id": "room_key", "name": "Room key", "type": "text",
-                         "position": 5000},
                     ],
                 })
             if self.res_t == "":
                 await workpeg.create_table({
                     "name": "Reservations", "namespace": "staysync_reservations",
                     "alias": "reservations", "permission": "760",
-                    "pre_save_hook": HOOK,
+                    "post_save_hook": HOOK,
                     "columns": [
                         {"id": "guest_name", "name": "Guest", "type": "text",
                          "position": 1000, "required": True},
@@ -222,7 +223,7 @@ class DashboardPage(App):
                          "position": 2000},
                         {"id": "guest_email", "name": "Email", "type": "text",
                          "position": 3000},
-                        {"id": "room_key", "name": "Room key", "type": "text",
+                        {"id": "room_key", "name": "Room ID", "type": "text",
                          "position": 4000, "required": True},
                         {"id": "room_code", "name": "Room", "type": "text",
                          "position": 5000},
@@ -248,7 +249,7 @@ class DashboardPage(App):
                 await workpeg.create_table({
                     "name": "Booking sites", "namespace": "staysync_channels",
                     "alias": "channels", "permission": "760",
-                    "pre_save_hook": HOOK,
+                    "post_save_hook": HOOK,
                     "columns": [
                         {"id": "room_key", "name": "Room key", "type": "text",
                          "position": 1000, "required": True},

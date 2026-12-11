@@ -1,9 +1,10 @@
 """Reservations: every booking from every site and from the front desk, in
 one list, and the form for a booking taken by phone, walk-in or message.
 
-The save hook asks the sync service whether the room is free; when it is
-not, the save is refused with the reason, and the form keeps everything
-the receptionist typed so they can pick another room or other dates."""
+Before it saves, the page reads the latest bookings and checks the room is
+free; when it is not, it says which booking holds it and keeps everything
+typed. Two saves in the same moment can still cross; the post-save hook
+then marks the later one "Double booked" and the dashboard flags it."""
 from workpeg.ui import (
     App, State, Padding, Column, Row, Wrap, Spacer, Container, Text, Button,
     Table, TableHeader, TableRow, TableCell, Modal, Input, TextInput,
@@ -17,6 +18,7 @@ from components import (
 )
 
 PAGE = 200
+CHECK_LIMIT = 500           # bookings read to check a room is free
 
 
 class ReservationsPage(App):
@@ -78,11 +80,9 @@ class ReservationsPage(App):
                 self.more = len(rows) == self.limit
                 self.room_rows = await workpeg.get_rows(self.rooms_t, limit=300)
                 self.room_options = [
-                    {"value": r["data"].get("room_key", ""),
+                    {"value": f"{r['id']}",
                      "label": r["data"]["code"] + " · " + r["data"]["name"]}
-                    for r in self.room_rows
-                    if r["data"].get("room_key", "") != ""
-                    and r["data"].get("active", True)]
+                    for r in self.room_rows if r["data"].get("active", True)]
                 self.filter()
             self.error = ""
         except Exception as e:
@@ -206,10 +206,29 @@ class ReservationsPage(App):
         if self.name_error != "" or self.room_error != "" or self.dates_error != "":
             return
         room = next((r for r in self.room_rows
-                     if r["data"].get("room_key", "") == self.room_key), None)
+                     if f"{r['id']}" == self.room_key), None)
         self.saving = True
         self.form_error = ""
         try:
+            # The room must be free: read the latest bookings now, not the
+            # list loaded earlier, so a booking made meanwhile is seen.
+            fresh = await workpeg.get_rows(self.table, limit=CHECK_LIMIT)
+            clash = next((r for r in fresh if f"{r['id']}" != ""
+                          and r["data"].get("room_key", "") == self.room_key
+                          and r["data"].get("status", "confirmed")
+                          in ["confirmed", "checked_in", "conflict"]
+                          and r["data"].get("check_in", "") < self.check_out
+                          and self.check_in < r["data"].get("check_out", "")),
+                         None)
+            if clash is not None:
+                self.form_error = (
+                    "That room is already booked from "
+                    + dates.format(clash["data"].get("check_in", ""), "medium")
+                    + " to " + dates.format(clash["data"].get("check_out", ""), "medium")
+                    + " (" + clash["data"].get("guest_name", "")
+                    + "). Choose another room or other dates. Everything you typed is kept.")
+                self.saving = False
+                return
             top = self.rows[0]["position"] if len(self.rows) > 0 else 0
             await workpeg.add_row(self.table, {
                 "data": {
@@ -228,7 +247,7 @@ class ReservationsPage(App):
                 "position": top + 1000,
             })
             self.adding = False
-            toast("Booked. Every connected site will block these nights.",
+            toast("Booked. Connected booking sites will block these nights.",
                   kind="success")
             await self.load()
         except Exception as e:

@@ -77,7 +77,7 @@ class CalendarPage(App):
         grid = []
         for room in self.room_rows:
             rd = room["data"]
-            key = rd.get("room_key", "")
+            key = f"{room['id']}"
             cells = []
             prev_id = ""
             for day in days:

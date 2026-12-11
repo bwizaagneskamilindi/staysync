@@ -1,9 +1,9 @@
 """One reservation: who, which room, which nights, where it came from, and
 the front desk's actions on it: check in, check out, change, cancel.
 
-Every save sends every column back (Workpeg replaces data whole) and goes
-through the save hook, so moving a guest to a taken room is refused. A
-failed save puts back what the server holds."""
+Every save sends every column back (Workpeg replaces data whole). Moving
+a guest to another room or dates first checks the room is free. A failed
+save puts back what the server holds."""
 from workpeg.ui import (
     App, State, Padding, Column, Row, Wrap, Spacer, Container, Expanded,
     Text, Button, Divider, Modal, Input, TextInput, TextArea, DateInput,
@@ -14,6 +14,9 @@ from workpeg.ui import (
 from components import (
     EmptyState, ErrorState, LoadingState, Notice, SourceTag, StatusTag,
 )
+
+
+CHECK_LIMIT = 500           # bookings read to check a room is free
 
 
 class ReservationPage(App):
@@ -67,10 +70,9 @@ class ReservationPage(App):
                 if self.rooms_t != "":
                     self.room_rows = await workpeg.get_rows(self.rooms_t, limit=300)
                     self.room_options = [
-                        {"value": r["data"].get("room_key", ""),
+                        {"value": f"{r['id']}",
                          "label": r["data"]["code"] + " · " + r["data"]["name"]}
-                        for r in self.room_rows
-                        if r["data"].get("room_key", "") != ""]
+                        for r in self.room_rows]
             self.error = ""
         except Exception as e:
             if e.status == 404:
@@ -204,7 +206,7 @@ class ReservationPage(App):
             self.form_error = "Check-out must be after check-in."
             return
         room = next((r for r in self.room_rows
-                     if r["data"].get("room_key", "") == self.room_key), None)
+                     if f"{r['id']}" == self.room_key), None)
         data = {}
         for k in self.row["data"]:
             data[k] = self.row["data"][k]
@@ -221,6 +223,29 @@ class ReservationPage(App):
         self.saving = True
         self.form_error = ""
         try:
+            moved = (self.room_key != self.row["data"].get("room_key", "")
+                     or self.check_in != self.row["data"].get("check_in", "")
+                     or self.check_out != self.row["data"].get("check_out", ""))
+            if moved and data["status"] in ["confirmed", "checked_in", "conflict"]:
+                # The room must be free: read the latest bookings now, not the
+                # list loaded earlier, so a booking made meanwhile is seen.
+                fresh = await workpeg.get_rows(self.table, limit=CHECK_LIMIT)
+                clash = next((r for r in fresh if f"{r['id']}" != self.row_id
+                              and r["data"].get("room_key", "") == self.room_key
+                              and r["data"].get("status", "confirmed")
+                              in ["confirmed", "checked_in", "conflict"]
+                              and r["data"].get("check_in", "") < self.check_out
+                              and self.check_in < r["data"].get("check_out", "")),
+                             None)
+                if clash is not None:
+                    self.form_error = (
+                        "That room is already booked from "
+                        + dates.format(clash["data"].get("check_in", ""), "medium")
+                        + " to " + dates.format(clash["data"].get("check_out", ""), "medium")
+                        + " (" + clash["data"].get("guest_name", "")
+                        + "). Choose another room or other dates. Your changes are kept.")
+                    self.saving = False
+                    return
             await workpeg.update_row(self.table, self.row_id, {"data": data})
             self.show(await workpeg.get_row(self.table, self.row_id))
             self.editing = False

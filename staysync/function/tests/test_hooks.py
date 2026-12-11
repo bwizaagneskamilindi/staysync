@@ -1,4 +1,4 @@
-"""The save hook, with the sync service replaced by a stub."""
+"""The post-save hook, with the sync service and the row write replaced."""
 import os
 import sys
 
@@ -8,79 +8,83 @@ import pytest  # noqa: E402
 
 from app import main as hook  # noqa: E402
 
-CONTEXT = {"business": "b1", "token": "t", "table": {"namespace": "staysync_reservations"},
-           "vault": {"secret": "wpv_test", "kid": "k1"}}
+
+def context(table, row_id=7):
+    return {"business": "b1", "token": "t", "row": {"id": row_id},
+            "table": {"namespace": "staysync_" + table, "uuid": "tbl"},
+            "vault": {"secret": "wpv_test", "kid": "k1"}}
 
 
 @pytest.fixture()
 def calls(monkeypatch):
-    seen = []
+    seen = {"service": [], "writes": []}
 
-    def fake(context, path, body):
-        seen.append((path, body))
+    def fake_call(ctx, path, body):
+        seen["service"].append((path, body))
         if path == "/v1/hooks/channel":
             return {"export_url": "https://sync.test/ical/tok.ics"}
-        if path == "/v1/hooks/reservation" and body["room_key"] == "taken":
-            raise ValueError("Room 101 is already booked from 2027-01-12 to 2027-01-15 (Airbnb).")
+        if path == "/v1/hooks/reservation" and body["room_key"] == "busy":
+            return {"status": "conflict"}
         return {"status": body.get("status", "confirmed")}
 
-    monkeypatch.setattr(hook, "call", fake)
+    monkeypatch.setattr(hook, "call", fake_call)
+    monkeypatch.setattr(hook, "write_back",
+                        lambda ctx, row_id, data: seen["writes"].append((row_id, data)))
     return seen
 
 
 def booking(**extra):
-    row = {"guest_name": "Ada", "room_key": "r1", "check_in": "2027-01-12",
-           "check_out": "2027-01-15"}
+    row = {"guest_name": "Ada", "room_key": "3", "room_code": "101",
+           "check_in": "2027-01-12", "check_out": "2027-01-15", "status": "confirmed"}
     row.update(extra)
     return row
 
 
-def test_desk_booking_gets_key_and_is_claimed(calls):
-    saved = hook.main(dict(CONTEXT), booking())
-    assert saved["reservation_key"].startswith("desk:")
-    assert saved["source"] == "phone" and saved["status"] == "confirmed"
-    assert calls[0][0] == "/v1/hooks/reservation"
+def test_pre_save_never_blocks(calls):
+    ctx = context("reservations")
+    del ctx["row"]
+    assert hook.main(ctx, {"anything": 1}) == {"anything": 1}
+    assert calls["service"] == []
 
 
-def test_taken_room_refuses_the_save(calls):
-    with pytest.raises(ValueError, match="already booked"):
-        hook.main(dict(CONTEXT), booking(room_key="taken"))
+def test_desk_booking_recorded_and_keyed(calls):
+    hook.main(context("reservations", 9), booking())
+    path, body = calls["service"][0]
+    assert path == "/v1/hooks/reservation" and body["reservation_key"] == "desk:9"
+    assert calls["writes"][0][1]["reservation_key"] == "desk:9"
 
 
-def test_bad_dates_never_reach_the_service(calls):
-    with pytest.raises(ValueError, match="after check-in"):
-        hook.main(dict(CONTEXT), booking(check_out="2027-01-12"))
-    with pytest.raises(ValueError, match="date"):
-        hook.main(dict(CONTEXT), booking(check_in="12/01/2027"))
-    assert calls == []
+def test_unchanged_booking_writes_nothing_back(calls):
+    hook.main(context("reservations", 9), booking(reservation_key="desk:9"))
+    assert calls["writes"] == []
 
 
-def test_inbound_rows_are_checked_not_claimed(calls):
-    context = dict(CONTEXT, actor="inbound")
-    del context["token"]
-    row = booking(reservation_key="airbnb:abc", source="airbnb", status="conflict")
-    assert hook.main(context, row)["status"] == "conflict"
-    assert calls == []
+def test_overlap_written_back_as_conflict(calls):
+    hook.main(context("reservations"), booking(room_key="busy", reservation_key="desk:7"))
+    assert calls["writes"][0][1]["status"] == "conflict"
 
 
-def test_room_gets_stable_key(calls):
-    context = dict(CONTEXT, table={"namespace": "staysync_rooms"})
-    saved = hook.main(context, {"code": " 101 ", "name": "Garden view"})
-    assert saved["room_key"].startswith("room-") and saved["code"] == "101"
-    again = hook.main(context, dict(saved, active=False))
-    assert again["room_key"] == saved["room_key"] and calls[1][1]["active"] is False
+def test_bad_rows_are_skipped_not_raised(calls):
+    assert "skipped" in hook.main(context("reservations"), booking(check_out="2027-01-12"))
+    assert calls["service"] == []
 
 
-def test_channel_stores_export_link(calls):
-    context = dict(CONTEXT, table={"namespace": "staysync_channels"})
-    saved = hook.main(context, {"room_key": "r1", "source": "airbnb",
-                                "import_url": "https://www.airbnb.com/calendar/ical/1.ics"})
-    assert saved["export_url"] == "https://sync.test/ical/tok.ics"
-    with pytest.raises(ValueError, match="https"):
-        hook.main(context, {"room_key": "r1", "source": "airbnb",
-                            "import_url": "http://example.com/x.ics"})
+def test_inbound_rows_are_left_alone(calls):
+    ctx = dict(context("reservations"), actor="inbound")
+    assert "skipped" in hook.main(ctx, booking(reservation_key="airbnb:x"))
+    assert calls["service"] == []
 
 
-def test_post_save_is_a_no_op(calls):
-    assert hook.main(dict(CONTEXT, row={"id": 5}), booking()) == booking()
-    assert calls == []
+def test_room_keyed_by_row_id(calls):
+    hook.main(context("rooms", 42), {"code": "101", "name": "Garden", "active": False})
+    assert calls["service"][0][1] == {"room_key": "42", "code": "101",
+                                      "name": "Garden", "active": False}
+
+
+def test_channel_link_written_back_once(calls):
+    row = {"room_key": "42", "source": "airbnb",
+           "import_url": "https://www.airbnb.com/calendar/ical/1.ics"}
+    hook.main(context("channels", 5), row)
+    assert calls["writes"][0][1]["export_url"] == "https://sync.test/ical/tok.ics"
+    hook.main(context("channels", 5), calls["writes"][0][1])
+    assert len(calls["writes"]) == 1

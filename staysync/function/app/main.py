@@ -1,44 +1,29 @@
-"""StaySync's save hook: one pre_save function for every StaySync table.
+"""StaySync's post-save hook: tell the sync service what the front desk saved.
 
-Rooms        give each room a stable room_key, register it with the service
-Channels     check a booking site's calendar link, register it, and store
-             the export link that site should import back
-Reservations check the stay and claim the room with the service; refuse the
-             save when the room is taken. Rows the service itself adds
-             (actor "inbound", from a booking site) are only checked
-Activity     passed through
+Workpeg has already saved the row when this runs, so nothing here refuses a
+save. (The Reservations page checks a room is free before it saves.)
 
-Raising an exception refuses the save and shows its message to staff.
+Rooms        register the room with the service; its key is the row id
+Booking sites register the site's calendar link, and write StaySync's own
+             link for that site back onto the row
+Reservations record the stay with the service; when it overlaps another
+             stay, write status "conflict" back so the dashboard flags it
+Activity     nothing
+
+Rows the service added itself (actor "inbound") are already known to it.
+On a dev install a post-save hook with no listener running is skipped,
+so saves work there without one.
 """
-import uuid
 from datetime import date
+
+import requests
 
 from app.service import call
 
+API = "https://api.workpeg.com"
 STATUSES = ("confirmed", "checked_in", "checked_out", "cancelled", "conflict")
 CHANNEL_SOURCES = ("airbnb", "booking_com", "expedia", "hotels_com", "vrbo",
                    "tripadvisor", "google", "other")
-
-
-def text(payload, name, limit, label, required=True):
-    value = payload.get(name, "")
-    value = value.strip() if isinstance(value, str) else ""
-    if required and not value:
-        raise ValueError(f"{label} is required.")
-    if len(value) > limit:
-        raise ValueError(f"{label} is too long (at most {limit} characters).")
-    return value
-
-
-def day(payload, name, label):
-    value = payload.get(name, "")
-    try:
-        if not isinstance(value, str) or len(value) != 10:
-            raise ValueError
-        date.fromisoformat(value)
-    except ValueError:
-        raise ValueError(f"{label} must be a date.") from None
-    return value
 
 
 def which_table(context, payload):
@@ -58,82 +43,95 @@ def which_table(context, payload):
     return "rooms"
 
 
-def save_room(context, payload):
-    payload["room_key"] = (text(payload, "room_key", 60, "Room key", required=False)
-                           or "room-" + uuid.uuid4().hex[:20])
-    payload["code"] = text(payload, "code", 20, "Room number")
-    payload["name"] = text(payload, "name", 120, "Room name")
-    payload["active"] = payload.get("active") is not False
+def table_uuid(context):
+    table = context.get("table")
+    if isinstance(table, dict):
+        return table.get("uuid") or ""
+    return table if isinstance(table, str) else ""
+
+
+def write_back(context, row_id, data):
+    """Update the saved row. This runs the hook again; the second run finds
+    nothing to change, so it stops there."""
+    token = context.get("token")
+    business = context.get("business")
+    table = table_uuid(context)
+    if not token or not business or not table:
+        return False
+    response = requests.patch(
+        f"{API}/v1/businesses/{business}/tables/{table}/rows/{row_id}/",
+        json={"data": data}, headers={"Authorization": f"Bearer {token}"},
+        timeout=8)
+    response.raise_for_status()
+    return True
+
+
+def is_day(value):
+    try:
+        return isinstance(value, str) and len(value) == 10 and bool(date.fromisoformat(value))
+    except ValueError:
+        return False
+
+
+def sync_room(context, row_id, data):
+    if not data.get("code") or not data.get("name"):
+        return {"skipped": "room has no number or name"}
     call(context, "/v1/hooks/room", {
-        "room_key": payload["room_key"], "code": payload["code"],
-        "name": payload["name"], "active": payload["active"]})
-    return payload
+        "room_key": str(row_id), "code": str(data["code"]).strip(),
+        "name": str(data["name"]).strip(), "active": data.get("active") is not False})
+    return {"synced": "room"}
 
 
-def save_channel(context, payload):
-    payload["channel_key"] = (text(payload, "channel_key", 60, "Channel key", required=False)
-                              or "ch-" + uuid.uuid4().hex[:20])
-    payload["room_key"] = text(payload, "room_key", 60, "Room")
-    source = text(payload, "source", 40, "Booking site")
-    if source not in CHANNEL_SOURCES:
-        raise ValueError("Choose which booking site this calendar comes from.")
-    url = text(payload, "import_url", 2000, "Calendar link")
-    if not url.startswith("https://"):
-        raise ValueError("The calendar link must start with https://.")
-    payload["active"] = payload.get("active") is not False
+def sync_channel(context, row_id, data):
+    url = str(data.get("import_url") or "").strip()
+    if (data.get("source") not in CHANNEL_SOURCES or not data.get("room_key")
+            or not url.startswith("https://")):
+        return {"skipped": "channel is incomplete"}
     reply = call(context, "/v1/hooks/channel", {
-        "channel_key": payload["channel_key"], "room_key": payload["room_key"],
-        "source": source, "import_url": url, "active": payload["active"]})
-    payload["export_url"] = reply.get("export_url", "")
-    return payload
+        "channel_key": str(row_id), "room_key": str(data["room_key"]),
+        "source": data["source"], "import_url": url,
+        "active": data.get("active") is not False})
+    export_url = reply.get("export_url", "")
+    if export_url and data.get("export_url") != export_url:
+        write_back(context, row_id, dict(data, export_url=export_url))
+    return {"synced": "channel"}
 
 
-def check_reservation(payload):
-    text(payload, "guest_name", 200, "Guest name")
-    text(payload, "room_key", 60, "Room")
-    check_in = day(payload, "check_in", "Check-in")
-    check_out = day(payload, "check_out", "Check-out")
-    if check_out <= check_in:
-        raise ValueError("Check-out must be after check-in.")
-    status = payload.get("status") or "confirmed"
-    if status not in STATUSES:
-        raise ValueError("Unknown reservation status.")
-    payload["status"] = status
-    return payload
-
-
-def save_reservation(context, payload):
-    check_reservation(payload)
-    if context.get("actor") == "inbound":
-        # Written by the sync service from a booking site's calendar: the
-        # service has already recorded it, and a site booking is never
-        # refused, only flagged as a conflict.
-        text(payload, "reservation_key", 120, "Reservation key")
-        return payload
-    payload["reservation_key"] = (
-        text(payload, "reservation_key", 120, "Reservation key", required=False)
-        or "desk:" + uuid.uuid4().hex)
-    payload["source"] = text(payload, "source", 40, "Source", required=False) or "phone"
+def sync_reservation(context, row_id, data):
+    status = data.get("status") or "confirmed"
+    if (not data.get("room_key") or status not in STATUSES
+            or not is_day(data.get("check_in")) or not is_day(data.get("check_out"))
+            or data["check_out"] <= data["check_in"]):
+        return {"skipped": "reservation is incomplete"}
+    key = data.get("reservation_key") or f"desk:{row_id}"
     reply = call(context, "/v1/hooks/reservation", {
-        "reservation_key": payload["reservation_key"],
-        "room_key": payload["room_key"],
-        "check_in": payload["check_in"], "check_out": payload["check_out"],
-        "status": payload["status"], "source": payload["source"],
-        "external_id": payload.get("external_id", "") or ""})
-    payload["status"] = reply.get("status", payload["status"])
-    return payload
+        "reservation_key": key, "room_key": str(data["room_key"]),
+        "room_code": str(data.get("room_code") or ""),
+        "room_name": str(data.get("room_name") or ""),
+        "check_in": data["check_in"], "check_out": data["check_out"],
+        "status": status, "source": data.get("source") or "phone",
+        "external_id": str(data.get("external_id") or "")})
+    recorded = reply.get("status", status)
+    if recorded != status or data.get("reservation_key") != key:
+        write_back(context, row_id, dict(data, status=recorded, reservation_key=key))
+    return {"synced": "reservation", "status": recorded}
 
 
 def main(context, payload):
     if not isinstance(payload, dict):
-        raise ValueError("Nothing to save.")
-    if isinstance(context.get("row"), dict):
-        return payload                 # a post-save call: nothing to do
+        return {}
+    row = context.get("row")
+    if not isinstance(row, dict) or row.get("id") is None:
+        # A pre-save call, from a table set up before StaySync stopped
+        # using one: let the save through unchanged.
+        return payload
+    if context.get("actor") == "inbound":
+        return {"skipped": "added by the sync service"}
     table = which_table(context, payload)
     if table == "rooms":
-        return save_room(context, payload)
+        return sync_room(context, row["id"], payload)
     if table == "channels":
-        return save_channel(context, payload)
+        return sync_channel(context, row["id"], payload)
     if table == "reservations":
-        return save_reservation(context, payload)
-    return payload
+        return sync_reservation(context, row["id"], payload)
+    return {"skipped": "nothing to sync"}

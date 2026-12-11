@@ -1,6 +1,6 @@
 """HTTP routes.
 
-/v1/hooks/*            called by the peg's save hook, signed (hook_auth)
+/v1/hooks/*            called by the peg's post-save hook, signed (hook_auth)
 /v1/workpeg/permission Workpeg's signed inbound-permission callback
 /ical/<token>.ics      the export feed one booking site imports
 /healthz               for the host's health check
@@ -138,8 +138,13 @@ async def hook_reservation(request: Request):
            "status": text(body, "status", 20),
            "source": source,
            "external_id": text(body, "external_id", 500, required=False)}
+    room = None
+    if text(body, "room_code", 40, required=False):
+        room = {"code": text(body, "room_code", 40),
+                "name": text(body, "room_name", 120, required=False) or text(body, "room_code", 40),
+                "active": True}
     with db.transaction() as tx:
-        status = store.claim(tx, business, res)
+        status = store.record(tx, business, res, room)
     worker.wake.set()                  # push any waiting rows soon
     return {"status": status}
 

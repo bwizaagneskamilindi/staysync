@@ -11,7 +11,7 @@ AGENTS.md        Workpeg's rules for building the peg (CLAUDE.md imports it)
 architecture.md  how StaySync works, its rules and its limits
 workpeg.json     the manifest: namespace, function, inbound permission
 ui/              the front desk: Dashboard, Reservations, Calendar, Rooms, Booking sites
-function/        the pre-save hook that guards availability
+function/        the post-save hook that tells the sync service what was saved
 sync_service/    the listener outside Workpeg: reads site calendars, serves feeds
 ```
 

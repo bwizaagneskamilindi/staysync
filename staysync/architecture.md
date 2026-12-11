@@ -16,12 +16,12 @@ gives the front desk one dashboard of every booking and where it came from.
  │  availability: one record per stay   │  minutes; decides if a room is free;
  │  per-site export feeds (.ics)        │  serves each site an export feed
  └──────────────────────────────────────┘
-    ▲ signed calls from the save hook      │ inbound key (booking_sync)
+    ▲ signed calls from the post-save hook │ inbound key (booking_sync)
     │                                      ▼ adds rows
  ┌──────────────────────────────────────┐
  │ Workpeg peg                          │
- │  function/  pre-save hook            │  refuses a desk booking for a taken
- │  ui/        dashboard + pages        │  room; registers rooms and sites
+ │  function/  post-save hook           │  tells the service what was saved;
+ │  ui/        dashboard + pages        │  pages check a room is free first
  │  tables: Rooms, Reservations,        │
  │          Booking sites, Sync activity│
  └──────────────────────────────────────┘
@@ -61,15 +61,21 @@ Limits to tell hotels about:
   Booking.com offer it to some properties only. Hotels with pooled room
   types connect to them through a channel manager instead.
 
-## Rules the service enforces
+## Rules
 
 - A stay runs from check-in up to (not including) check-out, so a guest can
   leave the morning another arrives.
 - `confirmed`, `checked_in` and `conflict` hold a room. `checked_out` and
   `cancelled` free it.
-- A desk save (manual booking, edit, room move) that overlaps a held stay is
-  **refused**. The hook raises, Workpeg shows the reason and the form keeps
-  what was typed.
+- **Desk bookings are saved straight into Workpeg's tables.** Before a new
+  booking, a room move or a date change, the page reads the latest 500
+  reservations and stops if the room is held. It names the booking that
+  holds it and keeps what was typed. No hook blocks the save, so on a dev
+  install saves work without a function listener.
+- **The cost:** two saves in the same moment can both pass the page's check.
+  The post-save hook then records both with the service, which marks the
+  later one `conflict`. The hook writes that status back, and the dashboard
+  shows it under "Needs attention".
 - A booking-site booking is **never refused**, because it has already
   happened on that site. If it overlaps, it is stored as `conflict` and the
   dashboard flags it.
@@ -81,19 +87,22 @@ Limits to tell hotels about:
 - A future booking that disappears from its site's feed is marked cancelled.
   Changed dates are applied in the service at once.
 - A closed room (Rooms > Close) is blocked on every site for a year.
-- If the service cannot be reached, desk saves are refused rather than risk
-  a double booking.
+- If the service cannot be reached, desk saves still succeed. The failed
+  post-save is only logged, and that booking reaches the booking sites'
+  feeds the next time its row is saved.
 
 ## Workpeg tables
 
 Each table is created from the Dashboard's "Set up StaySync" button with a
 table namespace (how pages find it), an alias (how the inbound key names it)
-and the pre-save hook `custom.staysync:1`.
+and, except Sync activity, the post-save hook `custom.staysync:1`. A room's
+id everywhere (`room_key` on reservations and booking sites) is its Workpeg
+row id.
 
 | Table | Namespace / alias | Notable columns |
 |---|---|---|
-| Rooms | `staysync_rooms` / `rooms` | `code`, `name`, `room_type`, `active`, `room_key` (set by the hook) |
-| Reservations | `staysync_reservations` / `reservations` | guest, `room_key`, `room_code`, `check_in`, `check_out` (YYYY-MM-DD), `source`, `status`, `external_id`, `notes`, `reservation_key` |
+| Rooms | `staysync_rooms` / `rooms` | `code` (unique, checked by the page), `name`, `room_type`, `active` |
+| Reservations | `staysync_reservations` / `reservations` | guest, `room_key`, `room_code`, `check_in`, `check_out` (YYYY-MM-DD), `source`, `status`, `external_id`, `notes`, `reservation_key` (`desk:<row id>` for desk bookings, set by the hook) |
 | Booking sites | `staysync_channels` / `channels` | `room_key`, `source`, `import_url` (the site's link), `export_url` (StaySync's link, set by the hook), `active` |
 | Sync activity | `staysync_activity` / `activity` | `kind` (new, changed, cancelled, conflict, sync_error, sync_ok), `message`, `reservation_key`, dates |
 
@@ -103,18 +112,23 @@ arrives as an Activity row instead. The dashboard lists every reservation
 that still differs from its latest activity, and **Apply** updates it in
 one click.
 
-## The save hook (`function/app/main.py`)
+## The post-save hook (`function/app/main.py`)
 
-One pre-save function serves all four tables and picks its branch from the
-table namespace:
+One function serves the tables and picks its branch from the table
+namespace. It runs after Workpeg has saved the row, so it never refuses
+anything:
 
-- **Rooms**: assigns `room_key`, then registers the room with the service.
-  The service refuses a duplicate room number.
-- **Booking sites**: checks the link is https, registers it, and writes back
-  `export_url`.
-- **Reservations**: validates the row and claims the room with the service.
-  A 409 becomes a refused save. Rows the service itself added
-  (`actor == "inbound"`) are only validated.
+- **Rooms**: registers the room (keyed by row id) with the service.
+- **Booking sites**: registers the site's link, then writes StaySync's
+  export link back onto the row as `export_url`.
+- **Reservations**: records the stay with the service. If the service
+  answers `conflict`, or the row has no `reservation_key` yet, it writes
+  those back onto the row. Rows the service itself added
+  (`actor == "inbound"`) are skipped.
+
+A write-back saves the row again, so the hook runs a second time. That run
+finds nothing to change and stops. A pre-save call, from a table created
+before this change, passes the row through unchanged.
 
 Calls are signed with a key derived from the business's Workpeg Vault
 secret. The first call from a business is also checked with that save's

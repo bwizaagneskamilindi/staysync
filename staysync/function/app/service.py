@@ -1,8 +1,8 @@
-"""The signed call from the save hook to the StaySync sync service.
+"""The signed call from the post-save hook to the StaySync sync service.
 
-The service is the one place that knows every booking from every site, so
-it decides whether a room is free. It must be reachable over HTTPS; when
-it is not, a save is refused rather than risk a double booking.
+The service keeps every booking from every site, to build the calendars
+booking sites import. A failure here never undoes a save: Workpeg logs it,
+and the row is sent again the next time it is saved.
 """
 import json
 
@@ -34,13 +34,12 @@ def call(context, path, body):
         }
     except vault.VaultUnavailable:
         raise RuntimeError("Workpeg Vault is off for this business, so StaySync "
-                           "cannot check availability. Ask an owner to turn it on.") from None
+                           "cannot reach its sync service. Ask an owner to turn it on.") from None
     try:
         response = requests.post(SERVICE_URL + path, data=raw, headers=headers,
                                  timeout=TIMEOUT)
     except requests.RequestException:
-        raise RuntimeError("StaySync's availability service did not answer, so "
-                           "nothing was saved. Try again in a minute.") from None
+        raise RuntimeError("The StaySync sync service did not answer.") from None
     try:
         reply = response.json()
     except ValueError:
@@ -51,6 +50,5 @@ def call(context, path, body):
     if response.status_code == 401:
         raise RuntimeError("StaySync could not confirm this business with Workpeg.")
     if response.status_code >= 400:
-        raise RuntimeError("StaySync's availability service failed, so nothing "
-                           "was saved. Try again in a minute.")
+        raise RuntimeError("The StaySync sync service failed.")
     return reply

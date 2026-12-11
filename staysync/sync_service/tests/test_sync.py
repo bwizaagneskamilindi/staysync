@@ -43,7 +43,7 @@ def add_channel(db, channel_key, source, room_key="r101"):
 
 def desk(db, key, check_in, check_out, status="confirmed", room_key="r101"):
     with db.transaction() as tx:
-        return store.claim(tx, BIZ, {
+        return store.record(tx, BIZ, {
             "reservation_key": key, "room_key": room_key, "check_in": check_in,
             "check_out": check_out, "status": status, "source": "phone"})
 
@@ -99,26 +99,23 @@ def test_render_round_trips():
 
 # ---- Desk bookings -------------------------------------------------------
 
-def test_desk_overlap_refused_and_turnover_allowed(db):
+def test_desk_overlap_is_recorded_as_conflict(db):
     setup_room(db)
-    desk(db, "a", "2027-01-12", "2027-01-15")
-    with pytest.raises(store.Conflict):
-        desk(db, "b", "2027-01-14", "2027-01-16")
-    desk(db, "c", "2027-01-15", "2027-01-17")          # same-day turnover
-    desk(db, "a", "2027-01-12", "2027-01-15", status="cancelled")
-    desk(db, "b", "2027-01-13", "2027-01-15")          # freed by the cancel
+    assert desk(db, "a", "2027-01-12", "2027-01-15") == "confirmed"
+    assert desk(db, "b", "2027-01-14", "2027-01-16") == "conflict"
+    assert desk(db, "c", "2027-01-15", "2027-01-17") == "conflict"   # overlaps b
+    desk(db, "b", "2027-01-14", "2027-01-16", status="cancelled")
+    # Saved again once the clash is gone, a conflict resolves itself.
+    assert desk(db, "c", "2027-01-15", "2027-01-17", status="conflict") == "confirmed"
 
 
-def test_closed_room_takes_no_new_booking(db):
-    setup_room(db, active=False)
-    with pytest.raises(domain.BookingError):
-        desk(db, "a", "2027-01-12", "2027-01-15")
-
-
-def test_duplicate_room_code_refused(db):
-    setup_room(db)
-    with pytest.raises(store.Conflict):
-        setup_room(db, room_key="other", code="101")
+def test_unknown_room_is_registered_from_the_booking(db):
+    with db.transaction() as tx:
+        status = store.record(tx, BIZ, {
+            "reservation_key": "k", "room_key": "77", "check_in": "2027-01-12",
+            "check_out": "2027-01-13", "status": "confirmed", "source": "phone"},
+            {"code": "201", "name": "Loft", "active": True})
+        assert status == "confirmed" and store.get_room(tx, BIZ, "77")["code"] == "201"
 
 
 # ---- Booking-site feeds ----------------------------------------------------
@@ -136,8 +133,7 @@ def test_site_booking_blocks_other_sites_and_desk(db):
         _, own = store.feed(tx, airbnb_token, today=TODAY)
     assert [(b["check_in"], b["check_out"]) for b in blocks] == [("2027-01-12", "2027-01-15")]
     assert own == []
-    with pytest.raises(store.Conflict):
-        desk(db, "walkin", "2027-01-13", "2027-01-14")
+    assert desk(db, "walkin", "2027-01-13", "2027-01-14") == "conflict"
     rows = outbox(db, "reservations")
     assert rows[0]["source"] == "airbnb" and rows[0]["guest_name"] == "Airbnb guest"
 
@@ -235,7 +231,7 @@ def test_http_flow(monkeypatch):
     assert client.post("/v1/hooks/reservation", content=raw, headers=headers).status_code == 200
     raw, headers = signed(dict(body, reservation_key="phone:2"))
     reply = client.post("/v1/hooks/reservation", content=raw, headers=headers)
-    assert reply.status_code == 409 and "already booked" in reply.json()["detail"]
+    assert reply.status_code == 200 and reply.json()["status"] == "conflict"
     ics = client.get(feed_url[len("https://sync.test"):])
     assert ics.headers["content-type"].startswith("text/calendar")
     assert "DTSTART;VALUE=DATE:20990101" in ics.text

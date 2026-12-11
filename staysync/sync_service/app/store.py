@@ -34,12 +34,9 @@ def _in(values):
 # ---- Rooms and channels ------------------------------------------------
 
 def upsert_room(tx, business, room):
+    # Room numbers are kept unique by the Rooms page; a clash here only
+    # makes feed names ambiguous, so it is not refused.
     code = room["code"].strip()
-    clash = tx.one(
-        "SELECT room_key FROM rooms WHERE business = ? AND lower(code) = lower(?)"
-        " AND room_key <> ?", (business, code, room["room_key"]))
-    if clash:
-        raise Conflict(f"Another room already uses the code {code}.")
     tx.execute(
         "INSERT INTO rooms (business, room_key, code, name, active, updated_at)"
         " VALUES (?, ?, ?, ?, ?, ?)"
@@ -105,40 +102,27 @@ def _holding(tx, business, room_key, check_in, check_out, exclude_key):
         (business, room_key, *OCCUPYING, check_out, check_in, exclude_key))
 
 
-def claim(tx, business, res):
-    """Record a desk save, or raise Conflict / BookingError."""
+def record(tx, business, res, room=None):
+    """Record a desk booking Workpeg has already saved; returns its status.
+
+    The front desk page checks the room is free before it saves, but two
+    saves can still cross. Nothing is refused here: an overlap is stored
+    as ``conflict`` (and a conflict that no longer overlaps is resolved),
+    and the hook writes that status back so the dashboard flags it."""
     domain.check_stay(res["check_in"], res["check_out"])
     if res["status"] not in domain.STATUSES:
         raise BookingError("Unknown reservation status.")
-    room = get_room(tx, business, res["room_key"])
-    if room is None:
-        raise BookingError("That room is not set up in StaySync. "
-                           "Open Rooms and save it again.")
+    if get_room(tx, business, res["room_key"]) is None:
+        if room is None:
+            raise BookingError("That room is not known to StaySync yet.")
+        upsert_room(tx, business, dict(room, room_key=res["room_key"]))
     tx.lock_room(business, res["room_key"])
     key = res["reservation_key"]
-    before = tx.one("SELECT * FROM reservations WHERE business = ? AND "
-                    "reservation_key = ?", (business, key))
-    moved = (before is None or before["room_key"] != res["room_key"]
-             or before["check_in"] != res["check_in"]
-             or before["check_out"] != res["check_out"])
-    if res["status"] in OCCUPYING:
-        if moved and not room["active"]:
-            raise BookingError(f"Room {room['code']} is closed for bookings.")
-        # A known double booking may be saved unchanged (a note, a phone
-        # number) until staff move it; anything else must be free.
-        keep_conflict = (res["status"] == "conflict" and not moved)
-        if not keep_conflict:
-            held = _holding(tx, business, res["room_key"], res["check_in"],
-                            res["check_out"], key)
-            if held:
-                first = held[0]
-                raise Conflict(
-                    f"Room {room['code']} is already booked from "
-                    f"{first['check_in']} to {first['check_out']} "
-                    f"({domain.source_label(first['source'])}).")
     status = res["status"]
-    if status == "conflict" and moved:
-        status = "confirmed"           # moved somewhere free: resolved
+    if status in OCCUPYING:
+        held = _holding(tx, business, res["room_key"], res["check_in"],
+                        res["check_out"], key)
+        status = "conflict" if held else ("confirmed" if status == "conflict" else status)
     tx.execute(
         "INSERT INTO reservations (business, reservation_key, room_key,"
         " check_in, check_out, status, source, channel_key, external_id,"
