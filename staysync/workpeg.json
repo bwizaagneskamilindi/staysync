@@ -1,6 +1,7 @@
 {
   "namespace": "staysync",
   "sdk": "0.175.0",
+  "summary": "Keeps a property's rooms in step across Airbnb, Booking.com, Expedia and other booking sites, and shows the front desk every booking in one place.",
   "function": {
     "entrypoint": "app.main:main"
   },
@@ -8,9 +9,9 @@
     {
       "name": "booking_sync",
       "kind": "inbound",
-      "purpose": "Adds reservations from connected booking sources to the Reservations table.",
+      "purpose": "Adds bookings, changes and cancellations from connected booking sites to Reservations and Sync activity.",
       "ask": "install",
-      "inbound": {"table": "reservations"}
+      "inbound": {"table": "*"}
     }
   ],
   "runtime": {

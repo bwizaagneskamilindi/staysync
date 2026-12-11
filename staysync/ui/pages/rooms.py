@@ -1,497 +1,270 @@
-"""Rooms: set up StaySync's tables, add rooms, deactivate and reactivate them.
-
-Deactivating a room stops new bookings for it; its existing reservations are
-left exactly as they are. The save hook (function/app/main.py) keeps the
-shared availability store in step, so a change only shows as done after
-Workpeg accepted it.
-"""
+"""Rooms: every room the property rents, each with its own calendar on the
+booking sites. A room is never deleted, so its booking history stays;
+closing it blocks it on every connected site until it is reopened."""
 from workpeg.ui import (
-    App, State, Padding, Column, Row, Spacer, Expanded, Container, Text,
-    Button, Modal, Input, TextInput, Switch, Table, TableHeader, TableRow,
-    TableCell, Tag, dates, navigate, biz_url, on_table_change, set_title,
-    store, toast, viewport, workpeg,
+    App, State, Padding, Column, Row, Spacer, Container, Text, Button, Table,
+    TableHeader, TableRow, TableCell, Tag, Modal, Input, TextInput, biz_url,
+    navigate, on_table_change, set_title, store, toast, workpeg,
 )
 
-from components import (
-    BookingStatusTag, EmptyState, ErrorState, LoadingState, PageHeader,
-)
+from components import EmptyState, ErrorState, LoadingState, Notice, PageHeader
 
-PAGE = 100
-HOOK = "custom.staysync:1"
+LIMIT = 300
 
 
 class RoomsPage(App):
-    rooms_table = State("")
-    reservations_table = State("")
-    room_rows = State([])
-    reservation_rows = State([])
-    items = State([])
-    active_count = State(0)
-    full = State(False)
-
+    table = State("")
+    rows = State([])
     loading = State(True)
-    fetching = State(False)
     error = State("")
-    setting_up = State(False)
-
-    # Add room form
+    needs_setup = State(False)
+    editing = State(False)
+    edit_id = State("")
+    saving = State(False)
+    busy = State(False)
     code = State("")
     name = State("")
+    room_type = State("")
+    form_error = State("")
     code_error = State("")
     name_error = State("")
-    adding = State(False)
-
-    # Deactivate / reactivate
-    confirming = State(False)
-    target = State({"id": None, "code": "", "name": "", "upcoming": 0,
-                    "upcoming_label": "", "active": True})
-    toggling = State(False)
 
     async def on_mount(self):
-        on_table_change(self.changed)
         store.page_title = "Rooms"
         set_title("Rooms")
+        on_table_change(self.changed)
         await self.load()
 
-    # ---- Reading -----------------------------------------------------
+    async def changed(self, event):
+        await self.load()
 
     async def load(self):
-        self.loading = True
         try:
-            await self.find_tables()
-            self.error = await self.fetch()
+            if self.table == "":
+                tables = await workpeg.get_tables("staysync_rooms")
+                self.table = tables[0]["uuid"] if len(tables) > 0 else ""
+            self.needs_setup = self.table == ""
+            if self.table != "":
+                self.rows = await workpeg.get_rows(self.table, limit=LIMIT)
+            self.error = ""
         except Exception as e:
             self.error = e.message
         self.loading = False
 
-    async def find_tables(self):
-        room_tables = await workpeg.get_tables("rooms")
-        reservation_tables = await workpeg.get_tables("reservations")
-        self.rooms_table = room_tables[0]["uuid"] if room_tables else ""
-        self.reservations_table = (
-            reservation_tables[0]["uuid"] if reservation_tables else ""
-        )
-
-    async def fetch(self):
-        if self.fetching or not self.rooms_table:
-            return ""
-        self.fetching = True
-        message = ""
-        try:
-            self.room_rows = await workpeg.get_rows(self.rooms_table, limit=PAGE)
-            if self.reservations_table:
-                self.reservation_rows = await workpeg.get_rows(
-                    self.reservations_table, limit=PAGE)
-            self.full = len(self.reservation_rows) >= PAGE
-            self.derive()
-        except Exception as e:
-            message = e.message
-        self.fetching = False
-        return message
-
-    async def changed(self, event):
-        if self.loading or not self.rooms_table:
-            return
-        message = await self.fetch()
-        if message != "":
-            toast(message, kind="danger")
-
     async def retry(self):
+        self.loading = True
         await self.load()
 
-    async def refresh(self):
-        message = await self.fetch()
-        if message != "":
-            toast(message, kind="danger")
-        else:
-            toast("Rooms refreshed", kind="success")
+    def go_setup(self):
+        navigate(biz_url("/"))
 
-    def derive(self):
-        # Upcoming stays per room: active reservations that end after today.
-        today = dates.today()
-        counts = {}
-        for row in self.reservation_rows:
-            data = row.get("data", {})
-            rid = str(data.get("room_id", ""))
-            if (data.get("status", "confirmed") != "cancelled"
-                    and data.get("check_out", "") > today):
-                counts[rid] = counts.get(rid, 0) + 1
-        active = []
-        inactive = []
-        for row in self.room_rows:
-            data = row.get("data", {})
-            rid = str(row.get("id"))
-            upcoming = counts.get(rid, 0)
-            item = {
-                "id": row.get("id"),
-                "code": data.get("code", ""),
-                "name": data.get("name", ""),
-                "active": data.get("active", False),
-                "upcoming": upcoming,
-                "upcoming_label": ("1 upcoming stay" if upcoming == 1
-                                   else f"{upcoming} upcoming stays"),
-            }
-            if item["active"]:
-                active.append(item)
-            else:
-                inactive.append(item)
-        # Active rooms first, inactive ones after them.
-        for item in inactive:
-            active.append(item)
-        self.items = active
-        self.active_count = len(active) - len(inactive)
+    def open_add(self):
+        self.edit_id = ""
+        self.code = ""
+        self.name = ""
+        self.room_type = ""
+        self.form_error = ""
+        self.code_error = ""
+        self.name_error = ""
+        self.editing = True
 
-    # ---- Set-up ------------------------------------------------------
+    def open_edit(self, row):
+        self.edit_id = row["id"]
+        self.code = row["data"].get("code", "")
+        self.name = row["data"].get("name", "")
+        self.room_type = row["data"].get("room_type", "")
+        self.form_error = ""
+        self.code_error = ""
+        self.name_error = ""
+        self.editing = True
 
-    async def set_up(self):
-        if self.setting_up:
-            return
-        self.setting_up = True
-        try:
-            if not self.rooms_table:
-                made = await workpeg.create_table({
-                    "name": "Rooms", "namespace": "rooms", "permission": "760",
-                    "pre_save_hook": HOOK, "post_save_hook": HOOK,
-                    "columns": [
-                        {"id": "name", "name": "Room name", "type": "text",
-                         "position": 1000, "required": True},
-                        {"id": "code", "name": "Room code", "type": "text",
-                         "position": 2000, "required": True},
-                        {"id": "active", "name": "Active", "type": "boolean",
-                         "position": 3000, "required": True},
-                    ],
-                })
-                self.rooms_table = made["uuid"]
-            if not await self.hook_ready(self.rooms_table, "pre_save_hook"):
-                self.setting_up = False
-                return
-            if not await self.hook_ready(self.rooms_table, "post_save_hook"):
-                self.setting_up = False
-                return
-            if not self.reservations_table:
-                made = await workpeg.create_table({
-                    "name": "Reservations", "namespace": "reservations",
-                    "permission": "760", "pre_save_hook": HOOK,
-                    "columns": [
-                        {"id": "reservation_key", "name": "Reservation key", "type": "text", "position": 1000, "required": True},
-                        {"id": "room_id", "name": "Room ID", "type": "text", "position": 2000, "required": True},
-                        {"id": "check_in", "name": "Check-in", "type": "text", "position": 3000, "required": True},
-                        {"id": "check_out", "name": "Check-out", "type": "text", "position": 4000, "required": True},
-                        {"id": "guest_name", "name": "Guest name", "type": "text", "position": 5000, "required": True},
-                        {"id": "guest_phone", "name": "Guest phone", "type": "text", "position": 6000},
-                        {"id": "source", "name": "Booking source", "type": "text", "position": 7000, "required": True},
-                        {"id": "external_booking_id", "name": "External booking ID", "type": "text", "position": 8000},
-                        {"id": "status", "name": "Status", "type": "text", "position": 9000, "required": True},
-                    ],
-                })
-                self.reservations_table = made["uuid"]
-            if not await self.hook_ready(self.reservations_table, "pre_save_hook"):
-                self.setting_up = False
-                return
-            await self.load()
-            toast("StaySync is set up. Add your rooms to start taking bookings.",
-                  kind="success")
-        except Exception as e:
-            # Someone may have created a table a moment earlier: look again.
-            await self.find_tables()
-            toast(e.message, kind="danger")
-        self.setting_up = False
-
-    async def hook_ready(self, table_id, phase):
-        # Workpeg's table read does not document hook fields, so only a
-        # different hook that Workpeg does report blocks set-up. A table
-        # created here carries the hook from create_table.
-        table = await workpeg.get_table(table_id)
-        current = table.get(phase, "")
-        if current and current != HOOK:
-            toast("The " + phase + " on this table is already used by another "
-                  "function. StaySync needs " + HOOK + "; an owner must "
-                  "resolve the hook in Workpeg.", kind="danger")
-            return False
-        return True
-
-    # ---- Add room ----------------------------------------------------
+    def close(self):
+        self.editing = False
 
     def set_code(self, value):
         self.code = value
-        self.code_error = ""
 
     def set_name(self, value):
         self.name = value
-        self.name_error = ""
 
-    async def add_room(self):
-        if self.adding or not self.rooms_table:
+    def set_room_type(self, value):
+        self.room_type = value
+
+    async def save(self):
+        if self.saving or self.table == "":
             return
-        code = self.code.strip()
-        name = self.name.strip()
-        self.code_error = ""
-        self.name_error = ""
-        if code == "":
-            self.code_error = "Enter a room code."
-        elif any(it["code"].lower() == code.lower() for it in self.items):
-            self.code_error = f"A room with code {code} already exists."
-        if name == "":
-            self.name_error = "Enter a room name."
+        self.code_error = "Give the room its number or code." if self.code.strip() == "" else ""
+        self.name_error = "Give the room a name guests will recognise." if self.name.strip() == "" else ""
+        clash = next((r for r in self.rows if r["id"] != self.edit_id
+                      and r["data"].get("code", "").lower() == self.code.strip().lower()),
+                     None)
+        if clash is not None:
+            self.code_error = "Another room already uses this number."
         if self.code_error != "" or self.name_error != "":
             return
-        self.adding = True
+        self.saving = True
+        self.form_error = ""
         try:
-            top = self.room_rows[0].get("position", 0) if self.room_rows else 0
-            await workpeg.add_row(self.rooms_table, {"data": {
-                "name": name, "code": code, "active": True,
-            }, "position": top + 1000})
-            self.code = ""
-            self.name = ""
-            self.adding = False
-            toast(f"Room {code} added", kind="success")
-            await self.changed({})
-        except Exception as e:
-            # Keep what was typed; the backend is the authority on codes.
-            self.code_error = e.message
-            self.adding = False
-
-    # ---- Deactivate / reactivate -------------------------------------
-
-    async def ask_toggle(self, item):
-        # Deactivating asks first; reactivating is safe and immediate.
-        self.target = item
-        if item["active"]:
-            self.confirming = True
-        else:
-            await self.set_active(True)
-
-    def keep_active(self):
-        if self.toggling:
-            return
-        self.confirming = False
-
-    async def confirm_deactivate(self):
-        await self.set_active(False)
-
-    async def set_active(self, active):
-        if self.toggling or not self.rooms_table:
-            return
-        self.toggling = True
-        row_id = self.target["id"]
-        try:
-            # Workpeg replaces data whole: copy every column, change one.
-            row = await workpeg.get_row(self.rooms_table, row_id)
-            data = {}
-            for key in row["data"]:
-                data[key] = row["data"][key]
-            data["active"] = active
-            await workpeg.update_row(self.rooms_table, row_id, {"data": data})
-            self.confirming = False
-            self.toggling = False
-            if active:
-                toast(f"Room {self.target['code']} is active again", kind="success")
+            if self.edit_id == "":
+                top = self.rows[0]["position"] if len(self.rows) > 0 else 0
+                await workpeg.add_row(self.table, {
+                    "data": {"code": self.code.strip(), "name": self.name.strip(),
+                             "room_type": self.room_type.strip(), "active": True},
+                    "position": top + 1000,
+                })
+                toast("Room added", kind="success")
             else:
-                toast(f"Room {self.target['code']} deactivated. Its existing "
-                      "reservations are unchanged.", kind="success")
-            await self.changed({})
+                row = next((r for r in self.rows if r["id"] == self.edit_id), None)
+                data = {}
+                for k in row["data"]:
+                    data[k] = row["data"][k]
+                data["code"] = self.code.strip()
+                data["name"] = self.name.strip()
+                data["room_type"] = self.room_type.strip()
+                await workpeg.update_row(self.table, self.edit_id, {"data": data})
+                toast("Room saved", kind="success")
+            self.editing = False
+            await self.load()
         except Exception as e:
-            self.toggling = False
+            self.form_error = e.message
+        self.saving = False
+
+    async def toggle(self, row):
+        if self.busy:
+            return
+        self.busy = True
+        data = {}
+        for k in row["data"]:
+            data[k] = row["data"][k]
+        data["active"] = not row["data"].get("active", True)
+        try:
+            await workpeg.update_row(self.table, row["id"], {"data": data})
+            if data["active"]:
+                toast("Room reopened on every booking site", kind="success")
+            else:
+                toast("Room closed: booking sites will block it", kind="success")
+            await self.load()
+        except Exception as e:
             toast(e.message, kind="danger")
-            await self.changed({})
+            await self.load()          # show what the server holds
+        self.busy = False
 
-    def new_reservation(self):
-        navigate(biz_url("/reservations?new=1"))
+    def build(self):
+        return Padding(
+            Column(
+                PageHeader("Rooms",
+                           "Each room has its own calendar on every booking site.",
+                           Button("Add room", icon="plus", on_click=self.open_add,
+                                  visible=not self.needs_setup and len(self.rows) > 0)),
+                self.body(),
+                Modal(self.form(), open=self.editing, on_close=self.close,
+                      title="Room details"),
+                gap=24,
+            ),
+            all=24,
+        )
 
-    # ---- Pieces ------------------------------------------------------
+    def body(self):
+        if self.loading:
+            return LoadingState("Loading rooms...")
+        elif self.error != "":
+            return ErrorState(self.error,
+                              Button("Try again", variant="outline-gray",
+                                     icon="refresh", on_click=self.retry))
+        elif self.needs_setup:
+            return EmptyState("door", "StaySync is not set up here yet",
+                              "Set it up from the Dashboard, or ask an owner "
+                              "if you expected to see rooms.",
+                              Button("Go to the Dashboard", variant="outline-gray",
+                                     on_click=self.go_setup))
+        elif len(self.rows) == 0:
+            return EmptyState("door", "No rooms yet",
+                              "Add every room you rent, with the number your "
+                              "staff use for it.",
+                              Button("Add room", icon="plus", on_click=self.open_add))
+        else:
+            return Table(
+                TableHeader(
+                    TableCell(title="Room"),
+                    TableCell(title="Name"),
+                    TableCell(title="Type"),
+                    TableCell(title="Bookings"),
+                    TableCell(title=""),
+                ),
+                *[TableRow(
+                    TableCell(Text(r["data"]["code"], weight="semibold")),
+                    TableCell(Text(r["data"]["name"])),
+                    TableCell(Text(r["data"].get("room_type", ""), variant="muted")),
+                    TableCell(self.state_tag(r)),
+                    TableCell(
+                        Row(
+                            Button("Edit", variant="ghost-gray", size="sm",
+                                   on_click=lambda: self.open_edit(r)),
+                            self.toggle_button(r),
+                            gap=8,
+                        ),
+                        align="end",
+                    ),
+                ) for r in self.rows],
+                search="Search rooms",
+                sortable=True,
+                footer=Text(f"{len(self.rows)} rooms", variant="caption"),
+            )
+
+    def state_tag(self, row):
+        if row["data"].get("active", True):
+            return Tag("Open", tone="success", dot=True)
+        else:
+            return Tag("Closed", tone="neutral", dot=True)
+
+    def toggle_button(self, row):
+        if row["data"].get("active", True):
+            return Button("Close", variant="outline-gray", size="sm",
+                          on_click=lambda: self.toggle(row))
+        else:
+            return Button("Reopen", variant="outline-gray", size="sm",
+                          on_click=lambda: self.toggle(row))
+
+    def form(self):
+        return Column(
+            Container(Notice("critical", "alert-circle", self.form_error),
+                      visible=self.form_error != ""),
+            self.code_field(),
+            self.name_field(),
+            Input(TextInput(value=self.room_type, on_change=self.set_room_type,
+                            placeholder="Double, Twin, Suite..."),
+                  label="Room type", hint="Optional"),
+            Row(
+                Spacer(),
+                Button("Cancel", variant="outline-gray", on_click=self.close),
+                self.save_button(),
+                gap=8,
+            ),
+            gap=16,
+        )
 
     def code_field(self):
         if self.code_error != "":
             return Input(TextInput(value=self.code, on_change=self.set_code,
-                                   placeholder="e.g. 103",
-                                   on_submit=self.add_room),
-                         label="Code", message=self.code_error, status="error")
+                                   autofocus=True),
+                         label="Room number", message=self.code_error,
+                         status="error")
         else:
             return Input(TextInput(value=self.code, on_change=self.set_code,
-                                   placeholder="e.g. 103",
-                                   on_submit=self.add_room),
-                         label="Code")
+                                   autofocus=True),
+                         label="Room number", hint="As your staff say it, e.g. 101.")
 
     def name_field(self):
         if self.name_error != "":
-            return Input(TextInput(value=self.name, on_change=self.set_name,
-                                   placeholder="e.g. Courtyard Double",
-                                   on_submit=self.add_room),
-                         label="Name", message=self.name_error, status="error")
+            return Input(TextInput(value=self.name, on_change=self.set_name),
+                         label="Room name", message=self.name_error,
+                         status="error")
         else:
-            return Input(TextInput(value=self.name, on_change=self.set_name,
-                                   placeholder="e.g. Courtyard Double",
-                                   on_submit=self.add_room),
-                         label="Name")
+            return Input(TextInput(value=self.name, on_change=self.set_name),
+                         label="Room name", hint="e.g. Garden view double.")
 
-    def add_button(self):
-        if self.adding:
-            return Button("Adding...", disabled=True)
+    def save_button(self):
+        if self.saving:
+            return Button("Saving...", disabled=True)
         else:
-            return Button("Add room", icon="plus", on_click=self.add_room)
-
-    def add_form(self):
-        if viewport.compact:
-            return Container(
-                Column(self.code_field(), self.name_field(), self.add_button(),
-                       gap=16),
-                variant="card", padding=16,
-            )
-        else:
-            return Container(
-                Row(
-                    Container(self.code_field(), width=160),
-                    Expanded(self.name_field()),
-                    # Line the button up with the inputs, under their labels.
-                    Padding(self.add_button(), top=24),
-                    gap=16, align="start",
-                ),
-                variant="card", padding=24,
-            )
-
-    def action_button(self, item):
-        if item["active"]:
-            return Button("Deactivate", variant="outline-gray", size="sm",
-                          on_click=lambda: self.ask_toggle(item))
-        else:
-            return Button("Reactivate", variant="outline-color", size="sm",
-                          on_click=lambda: self.ask_toggle(item))
-
-    def table(self):
-        return Table(
-            TableHeader(
-                TableCell(title="Code"),
-                TableCell(title="Name"),
-                TableCell(title="Status"),
-                TableCell(title="Upcoming stays"),
-                TableCell(title="Action"),
-            ),
-            *[TableRow(
-                TableCell(Column(
-                    Text(item["code"], weight="semibold", visible=item["active"]),
-                    Text(item["code"], variant="muted", visible=not item["active"]),
-                )),
-                TableCell(Column(
-                    Text(item["name"], visible=item["active"]),
-                    Text(item["name"], variant="muted", visible=not item["active"]),
-                )),
-                TableCell(BookingStatusTag("active" if item["active"]
-                                           else "inactive")),
-                TableCell(Text(item["upcoming_label"], variant="muted")),
-                TableCell(self.action_button(item)),
-            ) for item in self.items],
-        )
-
-    def cards(self):
-        return Column(
-            *[Container(
-                Row(
-                    Expanded(Column(
-                        Row(
-                            Text(item["code"], weight="semibold"),
-                            Text(item["name"]),
-                            gap=8,
-                        ),
-                        Row(
-                            BookingStatusTag("active" if item["active"]
-                                             else "inactive"),
-                            Text(item["upcoming_label"], variant="caption"),
-                            gap=8, align="center",
-                        ),
-                        gap=8,
-                    )),
-                    Switch(checked=item["active"],
-                           on_change=lambda value: self.ask_toggle(item),
-                           label="Active"),
-                    gap=16, align="center",
-                ),
-                variant="card", padding=16,
-            ) for item in self.items],
-            gap=8,
-        )
-
-    def room_list(self):
-        if len(self.items) == 0:
-            return EmptyState(
-                "door", "No rooms yet",
-                "Add your first room above to start taking reservations.",
-                Text("Each room is booked on its own, so add every room "
-                     "separately.", variant="caption"))
-        elif viewport.compact:
-            return self.cards()
-        else:
-            return Container(self.table(), variant="card", padding=0)
-
-    def setup_action(self):
-        if self.setting_up:
-            return Button("Setting up...", disabled=True)
-        else:
-            return Button("Set up StaySync", icon="plus", on_click=self.set_up)
-
-    def deactivate_button(self):
-        if self.toggling:
-            return Button("Deactivating...", disabled=True, error=True)
-        else:
-            return Button("Deactivate", error=True,
-                          on_click=self.confirm_deactivate)
-
-    def confirm_body(self):
-        return Column(
-            Text("Room " + self.target["code"] + " · " + self.target["name"],
-                 weight="semibold"),
-            Text("It won't be offered for new bookings. Existing reservations "
-                 "(" + self.target["upcoming_label"] + ") are kept as they "
-                 "are, and you can reactivate the room at any time."),
-            Row(
-                Spacer(),
-                Button("Keep active", variant="outline-gray",
-                       on_click=self.keep_active),
-                self.deactivate_button(),
-                gap=8,
-            ),
-            gap=24,
-        )
-
-    # ---- Page --------------------------------------------------------
-
-    def build(self):
-        if self.loading:
-            return LoadingState("Loading rooms...")
-        elif self.error != "":
-            return Padding(ErrorState(
-                self.error,
-                Button("Try again", variant="outline-gray", icon="refresh",
-                       on_click=self.retry)), all=24)
-        elif not self.rooms_table or not self.reservations_table:
-            return Padding(EmptyState(
-                "door", "Set up StaySync",
-                "Create this business's room list and reservations table. "
-                "If they already exist but you can't see them, ask an owner "
-                "for access.",
-                self.setup_action()), all=24)
-        else:
-            return Padding(Column(
-                PageHeader(
-                    "Rooms",
-                    f"{self.active_count} active of {len(self.items)} rooms. "
-                    "Each room is booked individually.",
-                    Row(
-                        Button("Refresh", variant="outline-gray", icon="refresh",
-                               on_click=self.refresh),
-                        Button("New reservation", variant="outline-gray",
-                               icon="calendar-plus",
-                               on_click=self.new_reservation,
-                               visible=self.active_count > 0),
-                        gap=8,
-                    ),
-                ),
-                self.add_form(),
-                self.room_list(),
-                Text("Upcoming stays count the most recent reservations "
-                     "loaded.", variant="caption", visible=self.full),
-                Modal(self.confirm_body(), open=self.confirming,
-                      on_close=self.keep_active,
-                      title="Deactivate this room?",
-                      width=480),
-                gap=24,
-            ), all=24)
+            return Button("Save room", icon="check", on_click=self.save)

@@ -1,59 +1,76 @@
-"""Input validation and normalized booking records shared by API paths."""
+"""Booking rules shared by every path into StaySync.
+
+A stay runs from check-in up to, not including, check-out, so one guest can
+leave on the morning another arrives. Statuses that hold a room are
+OCCUPYING; a cancelled or checked-out stay frees its nights.
+"""
 from datetime import date
-import re
+
+STATUSES = ("confirmed", "checked_in", "checked_out", "cancelled", "conflict")
+OCCUPYING = ("confirmed", "checked_in", "conflict")
+
+# Where a booking came from. Channels are booking sites with an iCal link;
+# the rest are entered by staff at the front desk.
+CHANNEL_SOURCES = {
+    "airbnb": "Airbnb",
+    "booking_com": "Booking.com",
+    "expedia": "Expedia",
+    "hotels_com": "Hotels.com",
+    "vrbo": "Vrbo",
+    "tripadvisor": "Tripadvisor",
+    "google": "Google",
+    "other": "Other site",
+}
+DESK_SOURCES = {
+    "phone": "Phone",
+    "walk_in": "Walk-in",
+    "whatsapp": "WhatsApp",
+    "email": "Email",
+    "website": "Own website",
+}
 
 
-ACTIVE_STATUSES = {"pending", "confirmed", "checked_in"}
-BOOKING_STATUSES = ACTIVE_STATUSES | {"cancelled"}
-SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+class BookingError(ValueError):
+    """A booking that breaks a rule; the message is shown to staff."""
 
 
-def parse_date(field_name, value):
-    """Accept one unambiguous date representation from every channel."""
+def parse_day(label, value):
     if not isinstance(value, str) or len(value) != 10:
-        raise ValueError(f"{field_name} must use YYYY-MM-DD format.")
+        raise BookingError(f"{label} must be a date like 2027-01-31.")
     try:
-        parsed = date.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(f"{field_name} must be a valid date.") from exc
-    if parsed.isoformat() != value:
-        raise ValueError(f"{field_name} must use YYYY-MM-DD format.")
-    return parsed
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise BookingError(f"{label} is not a real date.") from None
+    return day
 
 
-def validate_booking(data):
-    """Normalize and validate a booking before it reaches PostgreSQL."""
-    check_in = parse_date("Check-in", data.get("check_in"))
-    check_out = parse_date("Check-out", data.get("check_out"))
-    if check_out <= check_in:
-        raise ValueError("Check-out must be after check-in.")
-    room_id = str(data.get("room_id") or "").strip()
-    if not room_id or len(room_id) > 256 or any(ord(char) < 32 for char in room_id):
-        raise ValueError("Choose a room before saving the reservation.")
-    status = data.get("status", "confirmed")
-    if status not in BOOKING_STATUSES:
-        raise ValueError("Unsupported reservation status.")
-    source = str(data.get("source") or "").strip().lower()
-    if not SOURCE_RE.fullmatch(source):
-        raise ValueError("Booking source is required.")
-    reservation_key = str(data.get("reservation_key") or "").strip()
-    if (not reservation_key or len(reservation_key) > 512
-            or any(ord(char) < 32 for char in reservation_key)):
-        raise ValueError("Reservation key is required for safe retries.")
-    external_booking_id = str(data.get("external_booking_id") or "").strip() or None
-    if external_booking_id and (
-        len(external_booking_id) > 256
-        or any(ord(char) < 32 for char in external_booking_id)
-    ):
-        raise ValueError("External booking id must be at most 256 printable characters.")
-    return {
-        "reservation_key": reservation_key,
-        "room_id": room_id,
-        "check_in": check_in,
-        "check_out": check_out,
-        "guest_name": str(data.get("guest_name") or "").strip(),
-        "guest_phone": str(data.get("guest_phone") or "").strip(),
-        "source": source,
-        "external_booking_id": external_booking_id,
-        "status": status,
-    }
+def check_stay(check_in, check_out):
+    start = parse_day("Check-in", check_in)
+    end = parse_day("Check-out", check_out)
+    if end <= start:
+        raise BookingError("Check-out must be after check-in.")
+    if (end - start).days > 366:
+        raise BookingError("A stay can be at most a year long.")
+    return start, end
+
+
+def overlaps(a_in, a_out, b_in, b_out):
+    """Half-open ranges of ISO dates; ISO strings compare like dates."""
+    return a_in < b_out and b_in < a_out
+
+
+def covered(check_in, check_out, ranges):
+    """True when every night of [check_in, check_out) lies inside one of
+    *ranges*, a list of (in, out) ISO pairs."""
+    night = date.fromisoformat(check_in)
+    end = date.fromisoformat(check_out)
+    while night < end:
+        day = night.isoformat()
+        if not any(r_in <= day < r_out for r_in, r_out in ranges):
+            return False
+        night = date.fromordinal(night.toordinal() + 1)
+    return True
+
+
+def source_label(source):
+    return CHANNEL_SOURCES.get(source) or DESK_SOURCES.get(source) or source
