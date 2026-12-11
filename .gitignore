@@ -1,0 +1,28 @@
+# Python virtual environments
+.venv/
+.venv-wsl/
+venv/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Rails
+/log/*
+/tmp/*
+/storage/*
+/config/master.key
+
+# Dependencies
+node_modules/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Python cache files
+__pycache__/
+*.py[cod]
+.pytest_cache/

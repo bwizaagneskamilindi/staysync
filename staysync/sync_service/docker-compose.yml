@@ -1,0 +1,33 @@
+services:
+  database:
+    image: postgres:16
+    ports:
+      - "127.0.0.1:55432:5432"
+    environment:
+      POSTGRES_DB: staysync
+      POSTGRES_USER: staysync
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - staysync_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U staysync -d staysync"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://staysync:${POSTGRES_PASSWORD}@database:5432/staysync
+      STAYSYNC_ADMIN_TOKEN: ${STAYSYNC_ADMIN_TOKEN:?Set STAYSYNC_ADMIN_TOKEN in .env}
+      STAYSYNC_PERMISSION_SECRET: ${STAYSYNC_PERMISSION_SECRET:-}
+      STAYSYNC_ENCRYPTION_KEY: ${STAYSYNC_ENCRYPTION_KEY:?Set STAYSYNC_ENCRYPTION_KEY in .env}
+      PORT: 8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      database:
+        condition: service_healthy
+
+volumes:
+  staysync_data:

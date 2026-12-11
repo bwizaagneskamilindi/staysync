@@ -1,0 +1,23 @@
+{
+  "namespace": "staysync",
+  "sdk": "0.175.0",
+  "function": {
+    "entrypoint": "app.main:main"
+  },
+  "permissions": [
+    {
+      "name": "booking_sync",
+      "kind": "inbound",
+      "purpose": "Adds reservations from connected booking sources to the Reservations table.",
+      "ask": "install",
+      "inbound": {"table": "reservations"}
+    }
+  ],
+  "runtime": {
+    "default": "docker",
+    "docker": {
+      "host": "127.0.0.1",
+      "port": 8000
+    }
+  }
+}

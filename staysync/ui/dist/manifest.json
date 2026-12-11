@@ -1,0 +1,14 @@
+{
+  "namespace": "staysync",
+  "permissions": [
+    {
+      "ask": "install",
+      "inbound": {
+        "table": "reservations"
+      },
+      "kind": "inbound",
+      "name": "booking_sync",
+      "purpose": "Adds reservations from connected booking sources to the Reservations table."
+    }
+  ]
+}
