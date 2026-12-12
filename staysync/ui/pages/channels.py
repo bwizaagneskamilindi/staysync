@@ -89,26 +89,70 @@ class ChannelsPage(App):
     def close(self):
         self.adding = False
 
+    # Choosing or typing clears that field's message; Save checks again.
     def set_room_key(self, value):
         self.room_key = value
+        self.room_error = ""
 
     def set_source(self, value):
         self.source = value
+        self.room_error = ""
 
     def set_import_url(self, value):
         self.import_url = value
+        self.url_error = ""
+
+    # ---- Checks: each returns "" or what to fix ------------------------
+
+    def url_problem(self, url):
+        if url == "":
+            return "Paste the calendar link you copied from the site."
+        if url[0:8].lower() != "https://":
+            return "The link must start with https://."
+        if len(url) > 2000:
+            return "That link is too long to be a calendar link."
+        if " " in url:
+            return "A link has no spaces. Copy it again from the site."
+        host = url[8:]
+        end = len(host)
+        for i in range(len(host)):
+            if host[i:i + 1] in "/?#" and i < end:
+                end = i
+        host = host[0:end]
+        if "." not in host or host[0:1] == "." or host[len(host) - 1:] == ".":
+            return "That doesn't look like a web address. Copy it again from the site."
+        same = next((r for r in self.rows
+                     if r["data"].get("import_url", "").strip() == url), None)
+        if same is not None:
+            return ("This calendar is already connected, to room "
+                    + same["data"].get("room_code", "") + ".")
+        return ""
+
+    def room_problem(self):
+        if self.room_key == "":
+            return "Choose the room this calendar belongs to."
+        room = next((r for r in self.room_rows
+                     if f"{r['id']}" == self.room_key), None)
+        if room is None:
+            return "Choose the room this calendar belongs to."
+        if not room["data"].get("active", True):
+            return "That room is closed. Reopen it under Rooms first."
+        taken = next((r for r in self.rows
+                      if r["data"].get("room_key", "") == self.room_key
+                      and r["data"].get("source", "") == self.source
+                      and self.source != "other"
+                      and r["data"].get("active", True)), None)
+        if taken is not None:
+            return ("This room already has a calendar from that site. "
+                    "Pause the old one first.")
+        return ""
 
     async def save(self):
         if self.saving or self.table == "":
             return
         url = self.import_url.strip()
-        self.room_error = "Choose the room this calendar belongs to." if self.room_key == "" else ""
-        if url == "":
-            self.url_error = "Paste the calendar link you copied from the site."
-        elif url[0:8] != "https://":
-            self.url_error = "The link must start with https://."
-        else:
-            self.url_error = ""
+        self.room_error = self.room_problem()
+        self.url_error = self.url_problem(url)
         if self.room_error != "" or self.url_error != "":
             return
         room = next((r for r in self.room_rows

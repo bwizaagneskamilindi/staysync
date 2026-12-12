@@ -68,9 +68,10 @@ class Landing(App):
 
 class Main(Router):
     # page_title feeds the Scaffold's top bar; every page writes it.
-    # prefill_* carry a booking started from a free night on the Calendar.
-    store = Store(business="", page_title="", prefill_room="",
-                  prefill_check_in="")
+    # prefill_* carry a booking started on the Calendar: prefill_open asks
+    # the Reservations page to open its form, with the chosen room and nights.
+    store = Store(business="", page_title="", prefill_open=False,
+                  prefill_room="", prefill_check_in="", prefill_check_out="")
     # The StaySync teal, with white text: contrast holds in light and dark.
     theme = Theme(primary="#0F766E", primary_fg="#FFFFFF", radius="8px")
     routes = [
