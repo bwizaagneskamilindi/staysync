@@ -1,6 +1,7 @@
 """HTTP routes.
 
-/v1/hooks/*            called by the peg's post-save hook, signed (hook_auth)
+/v1/hooks/*            called by the peg's post-save hook, signed (hook_auth);
+                       the saved row is read back from Workpeg (workpeg_rows)
 /v1/workpeg/permission Workpeg's signed inbound-permission callback
 /ical/<token>.ics      the export feed one booking site imports
 /healthz               for the host's health check
@@ -13,7 +14,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from app import config, domain, hook_auth, ical, store, workpeg_inbound
+from app import config, domain, hook_auth, ical, store, workpeg_inbound, workpeg_rows
 from app.db import Database
 from app.domain import BookingError
 from app.store import Conflict
@@ -53,6 +54,19 @@ async def signed_body(request):
     return business, body
 
 
+async def saved(request, kind):
+    """The business, row id and row data of a signed hook call, the data
+    read from Workpeg itself: the call's body only names the row."""
+    business, body = await signed_body(request)
+    table, row_id = body.get("table"), body.get("row_id")
+    if not isinstance(table, str) or not isinstance(row_id, str):
+        raise BookingError("Say which table and row were saved.")
+    token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    data = workpeg_rows.saved_row(business, table, row_id, token, kind)
+    # Workpeg may hold null for an empty column; the rules below want text.
+    return business, row_id, {k: ("" if v is None else v) for k, v in data.items()}
+
+
 def text(body, name, limit, required=True):
     value = body.get(name, "")
     if not isinstance(value, str):
@@ -82,6 +96,11 @@ async def conflict(request, exc):
     return problem(409, str(exc))
 
 
+@app.exception_handler(workpeg_rows.NotConfirmed)
+async def not_confirmed(request, exc):
+    return problem(403, str(exc))
+
+
 @app.exception_handler(hook_auth.Unauthorized)
 async def unauthorized(request, exc):
     return problem(401, str(exc))
@@ -96,11 +115,11 @@ def healthz():
 
 @app.post("/v1/hooks/room")
 async def hook_room(request: Request):
-    business, body = await signed_body(request)
-    room = {"room_key": key(body, "room_key"),
-            "code": text(body, "code", 40),
-            "name": text(body, "name", 120),
-            "active": body.get("active") is True}
+    business, row_id, data = await saved(request, "room")
+    room = {"room_key": row_id,
+            "code": text(data, "code", 40),
+            "name": text(data, "name", 120),
+            "active": data.get("active") is not False}
     with db.transaction() as tx:
         store.upsert_room(tx, business, room)
     return {"ok": True}
@@ -108,19 +127,19 @@ async def hook_room(request: Request):
 
 @app.post("/v1/hooks/channel")
 async def hook_channel(request: Request):
-    business, body = await signed_body(request)
-    source = text(body, "source", 40)
+    business, row_id, data = await saved(request, "channel")
+    source = text(data, "source", 40)
     if source not in domain.CHANNEL_SOURCES:
         raise BookingError("Choose which booking site this calendar is from.")
-    url = text(body, "import_url", 2000)
+    url = text(data, "import_url", 2000)
     try:
         check_url(url)
     except FeedError as exc:
         raise BookingError(str(exc)) from None
-    channel = {"channel_key": key(body, "channel_key"),
-               "room_key": key(body, "room_key"),
+    channel = {"channel_key": row_id,
+               "room_key": key(data, "room_key"),
                "source": source, "import_url": url,
-               "active": body.get("active") is True}
+               "active": data.get("active") is not False}
     with db.transaction() as tx:
         token = store.upsert_channel(tx, business, channel)
     worker.wake.set()                  # read the new calendar now
@@ -129,19 +148,20 @@ async def hook_channel(request: Request):
 
 @app.post("/v1/hooks/reservation")
 async def hook_reservation(request: Request):
-    business, body = await signed_body(request)
-    source = text(body, "source", 40)
-    res = {"reservation_key": key(body, "reservation_key"),
-           "room_key": key(body, "room_key"),
-           "check_in": text(body, "check_in", 10),
-           "check_out": text(body, "check_out", 10),
-           "status": text(body, "status", 20),
-           "source": source,
-           "external_id": text(body, "external_id", 500, required=False)}
+    business, row_id, data = await saved(request, "reservation")
+    if not text(data, "reservation_key", 120, required=False):
+        data["reservation_key"] = f"desk:{row_id}"
+    res = {"reservation_key": key(data, "reservation_key"),
+           "room_key": key(data, "room_key"),
+           "check_in": text(data, "check_in", 10),
+           "check_out": text(data, "check_out", 10),
+           "status": text(data, "status", 20, required=False) or "confirmed",
+           "source": text(data, "source", 40, required=False) or "phone",
+           "external_id": text(data, "external_id", 500, required=False)}
     room = None
-    if text(body, "room_code", 40, required=False):
-        room = {"code": text(body, "room_code", 40),
-                "name": text(body, "room_name", 120, required=False) or text(body, "room_code", 40),
+    if text(data, "room_code", 40, required=False):
+        room = {"code": text(data, "room_code", 40),
+                "name": text(data, "room_name", 120, required=False) or text(data, "room_code", 40),
                 "active": True}
     with db.transaction() as tx:
         status = store.record(tx, business, res, room)
@@ -152,11 +172,11 @@ async def hook_reservation(request: Request):
 @app.post("/v1/workpeg/permission")
 async def permission_callback(request: Request):
     raw = await request.body()
-    if len(raw) > MAX_BODY:
+    if len(raw) > workpeg_inbound.MAX_CALLBACK:
         return problem(413, "Too large.")
     try:
-        event, body = workpeg_inbound.verify_callback(request.headers, raw)
-        result = workpeg_inbound.handle_callback(db, event, body)
+        event, delivery, body = workpeg_inbound.verify_callback(request.headers, raw)
+        result = workpeg_inbound.handle_callback(db, event, delivery, body)
     except workpeg_inbound.BadCallback as exc:
         return problem(400, str(exc))
     worker.wake.set()

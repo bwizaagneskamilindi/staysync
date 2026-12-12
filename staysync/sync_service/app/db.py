@@ -58,13 +58,22 @@ SCHEMA = [
         uid TEXT NOT NULL,
         created_at TEXT NOT NULL,
         PRIMARY KEY (business, channel_key, uid))""",
-    """CREATE TABLE IF NOT EXISTS inbound_keys (
-        business TEXT NOT NULL PRIMARY KEY,
+    # One row per grant: each owner or admin who allows booking_sync gets
+    # a grant and a key of their own. state is active, paused or revoked.
+    """CREATE TABLE IF NOT EXISTS inbound_grants (
+        grant_id TEXT NOT NULL PRIMARY KEY,
+        business TEXT NOT NULL,
         key_id TEXT NOT NULL,
         key_enc TEXT NOT NULL,
         sequence INTEGER NOT NULL,
-        active INTEGER NOT NULL,
+        state TEXT NOT NULL,
         updated_at TEXT NOT NULL)""",
+    """CREATE INDEX IF NOT EXISTS inbound_grants_business
+        ON inbound_grants (business, state)""",
+    # Workpeg callback deliveries seen in the last ten minutes.
+    """CREATE TABLE IF NOT EXISTS callback_deliveries (
+        delivery TEXT NOT NULL PRIMARY KEY,
+        seen_at DOUBLE PRECISION NOT NULL)""",
     # Rows waiting to be written into the business's Workpeg tables. The id
     # is the Idempotency-Key, so a retry never adds a row twice.
     """CREATE TABLE IF NOT EXISTS outbox (

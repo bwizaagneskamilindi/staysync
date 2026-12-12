@@ -4,8 +4,8 @@ The listener that runs outside Workpeg. It:
 
 - reads every connected booking site's iCal calendar on a timer, and
   records new, changed and cancelled bookings;
-- decides whether a room is free (the save hook asks it before a desk
-  booking is saved);
+- records every room, booking site and desk booking the peg's post-save
+  hook sends it, and marks an overlapping booking as a double booking;
 - serves each site a calendar feed of the nights booked elsewhere,
   `GET /ical/<token>.ics`;
 - adds site bookings and activity to the business's Workpeg tables through
@@ -47,6 +47,6 @@ database, not the one the previous version of the service used.
 | Route | Who calls it |
 |---|---|
 | `GET /healthz` | your host's health check |
-| `POST /v1/hooks/room`, `/v1/hooks/channel`, `/v1/hooks/reservation` | the peg's save hook, signed with a Workpeg Vault key |
-| `POST /v1/workpeg/permission` | Workpeg, signed, when an owner allows or revokes `booking_sync` |
+| `POST /v1/hooks/room`, `/v1/hooks/channel`, `/v1/hooks/reservation` | the peg's save hook, signed with a Workpeg Vault key; names the saved row, which the service reads back from Workpeg |
+| `POST /v1/workpeg/permission` | Workpeg, signed, when an owner or admin allows, changes or revokes `booking_sync` (one key per grant) |
 | `GET /ical/<token>.ics` | booking sites importing StaySync's calendar |

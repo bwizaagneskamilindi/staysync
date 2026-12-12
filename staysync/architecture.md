@@ -135,6 +135,36 @@ secret. The first call from a business is also checked with that save's
 short-lived Workpeg token. After that the service compares only the key's
 hash.
 
+The signature only says the call came from someone in that business, and
+any member could enroll a key of their own. So the service never trusts the
+call's body for data. The body names the saved table and row; the service
+reads that row back from Workpeg with the saving person's token, checks the
+table is that business's StaySync table of the right kind, and records only
+what Workpeg returned (`sync_service/app/workpeg_rows.py`). Nobody can do
+more through the service than they can already do in the tables. A save with
+no Workpeg token (none comes with a row added through an inbound key) is
+refused, and those rows are skipped by the hook anyway.
+
+### booking_sync grants
+
+Each owner or admin who allows `booking_sync` gets a grant and a key of
+their own, so the service keeps keys per grant, not per business, and uses
+the most recently confirmed active one. The callback is checked in the
+order Workpeg's guide gives: size (16 KiB), the four `X-Workpeg-*` headers,
+the timestamp, the signature, event and delivery matching the body, a
+delivery not seen in ten minutes, a callback for this peg's own permission,
+the key matching its `key_id`, `whoami` naming the same business and grant,
+and a sequence newer than the one held. Any other answer than 2xx makes
+Workpeg revoke the new key, so the key is stored before the reply.
+
+- `permission.revoked` ends one grant; a revoke naming an older, replaced
+  key leaves the current key alone.
+- `permission.changed` is a hint: the service asks `whoami` and marks the
+  grant active or paused.
+- When adding rows, `409`, `429` and `503` wait for the next round without
+  counting against the row; `403` pauses the grant until a change notice
+  says otherwise; `401` ends it.
+
 ## Status and what is left to do
 
 See `README.md` for the release checklist.

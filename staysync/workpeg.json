@@ -1,6 +1,6 @@
 {
   "namespace": "staysync",
-  "sdk": "0.175.0",
+  "sdk": "0.178.0",
   "summary": "Keeps a property's rooms in step across Airbnb, Booking.com, Expedia and other booking sites, and shows the front desk every booking in one place.",
   "function": {
     "entrypoint": "app.main:main"
@@ -11,7 +11,184 @@
       "kind": "inbound",
       "purpose": "Adds bookings, changes and cancellations from connected booking sites to Reservations and Sync activity.",
       "ask": "install",
-      "inbound": {"table": "*"}
+      "inbound": {
+        "table": "*"
+      }
+    }
+  ],
+  "actions": [
+    {
+      "name": "find_bookings",
+      "title": "Find bookings",
+      "description": "Lists the property's bookings from every booking site and the desk. Dates are YYYY-MM-DD. Filter check_in by a date for that day's arrivals, check_out for departures. A booking holds its room from check_in up to the night before check_out; statuses confirmed, checked_in and conflict hold it, so a room is free when none of its bookings with those statuses overlap.",
+      "risk": "read",
+      "via": {
+        "table": "reservations",
+        "operation": "list",
+        "fields": {
+          "guest": "guest_name",
+          "phone": "guest_phone",
+          "email": "guest_email",
+          "room": "room_code",
+          "room_name": "room_name",
+          "check_in": "check_in",
+          "check_out": "check_out",
+          "source": "source",
+          "status": "status",
+          "reference": "external_id",
+          "notes": "notes"
+        },
+        "filters": [
+          "room",
+          "check_in",
+          "check_out",
+          "status",
+          "source",
+          "guest"
+        ]
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "list_rooms",
+      "title": "List rooms",
+      "description": "Lists the property's rooms: room number, name, type and whether it is open for bookings. A room's id is the room_id a new booking needs.",
+      "risk": "read",
+      "via": {
+        "table": "rooms",
+        "operation": "list",
+        "fields": {
+          "number": "code",
+          "name": "name",
+          "type": "room_type",
+          "open": "active"
+        },
+        "filters": [
+          "number",
+          "type",
+          "open"
+        ]
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "create_booking",
+      "title": "Book a room",
+      "description": "Adds a booking taken at the desk, by phone, WhatsApp, email or the website. room_id is the room's id from list_rooms, room its number. status is confirmed. source is one of phone, walk_in, whatsapp, email, website. Check with find_bookings that the room is free first: StaySync then blocks these nights on every connected booking site.",
+      "risk": "write",
+      "via": {
+        "table": "reservations",
+        "operation": "create",
+        "fields": {
+          "guest": "guest_name",
+          "phone": "guest_phone",
+          "email": "guest_email",
+          "room_id": "room_key",
+          "room": "room_code",
+          "room_name": "room_name",
+          "check_in": "check_in",
+          "check_out": "check_out",
+          "source": "source",
+          "status": "status",
+          "notes": "notes"
+        }
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "confirm": "Book room {room} for {guest}, {check_in} to {check_out}?"
+    },
+    {
+      "name": "set_booking_status",
+      "title": "Check in, check out or cancel a booking",
+      "description": "Changes one booking's status: checked_in when the guest arrives, checked_out when they leave, cancelled to cancel it, which frees the room on every booking site. Find the booking's id with find_bookings. A booking made on a booking site must also be cancelled on that site, so the guest is told.",
+      "risk": "write",
+      "via": {
+        "table": "reservations",
+        "operation": "update",
+        "fields": {
+          "status": "status"
+        }
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "confirm": "Mark this booking {status}?"
+    },
+    {
+      "name": "booking_site_activity",
+      "title": "Booking site activity",
+      "description": "Lists what StaySync picked up from booking sites, newest first: new bookings, date changes, cancellations, double bookings and calendars it could not read. kind is new, changed, cancelled, conflict, sync_error or sync_ok.",
+      "risk": "read",
+      "via": {
+        "table": "activity",
+        "operation": "list",
+        "fields": {
+          "kind": "kind",
+          "message": "message",
+          "when": "happened_at",
+          "source": "source",
+          "check_in": "check_in",
+          "check_out": "check_out",
+          "status": "status"
+        },
+        "filters": [
+          "kind",
+          "source"
+        ]
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "list_booking_sites",
+      "title": "List connected booking sites",
+      "description": "Lists which booking site calendars are connected for each room, and whether each is syncing.",
+      "risk": "read",
+      "via": {
+        "table": "channels",
+        "operation": "list",
+        "fields": {
+          "room": "room_code",
+          "site": "source",
+          "syncing": "active"
+        },
+        "filters": [
+          "room",
+          "site",
+          "syncing"
+        ]
+      },
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ],
+  "skills": [
+    {
+      "name": "front-desk",
+      "version": "1.0.0",
+      "title": "Front desk with StaySync",
+      "tools": [
+        "find_bookings",
+        "list_rooms",
+        "create_booking",
+        "set_booking_status",
+        "booking_site_activity",
+        "list_booking_sites"
+      ],
+      "instructions": "You help a small hotel's front desk with StaySync.\n\n- Arrivals today: find_bookings with check_in set to today's date. Departures: check_out set to today. Guests in house: status checked_in.\n- Is a room free from A to B? Use find_bookings for that room and look at bookings whose status is confirmed, checked_in or conflict. The room is free when each of them ends on or before A (check_out <= A) or starts on or after B (check_in >= B). Say which booking is in the way when it is not free.\n- To book, find the room's id and number with list_rooms, check it is free, then create_booking with status confirmed and the source the guest used.\n- Check in, check out and cancel with set_booking_status. When a cancelled booking came from a booking site, remind the person to cancel it on that site too.\n- A status of conflict is a double booking: say so plainly and suggest moving one guest to a free room of the same type.\n- Booking sites read StaySync's calendar every one to three hours, so a new booking can take that long to block the room everywhere.\n- Show dates as people write them (12 Dec 2026), never as raw ids."
     }
   ],
   "runtime": {

@@ -49,6 +49,8 @@ def call(context, path, body):
         raise ValueError(detail or "StaySync refused this change.")
     if response.status_code == 401:
         raise RuntimeError("StaySync could not confirm this business with Workpeg.")
+    if response.status_code == 403:
+        raise RuntimeError(detail or "StaySync could not confirm this save with Workpeg.")
     if response.status_code >= 400:
         raise RuntimeError("The StaySync sync service failed.")
     return reply
