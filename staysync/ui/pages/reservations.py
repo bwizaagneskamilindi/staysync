@@ -24,6 +24,8 @@ CHECK_LIMIT = 500           # bookings read to check a room is free
 class ReservationsPage(App):
     table = State("")
     rooms_t = State("")
+    chans_t = State("")
+    channel_rows = State([])
     rows = State([])
     room_rows = State([])
     room_options = State([])
@@ -49,19 +51,29 @@ class ReservationsPage(App):
     name_error = State("")
     room_error = State("")
     dates_error = State("")
+    phone_error = State("")
+    email_error = State("")
+    notes_error = State("")
+    source_error = State("")
+    today = State("")
 
     async def on_mount(self):
         store.page_title = "Reservations"
         set_title("Reservations")
         on_table_change(self.changed)
         await self.load()
-        if store.prefill_room != "" and not self.needs_setup:
+        if (store.prefill_open or store.prefill_room != "") and not self.needs_setup:
             self.open_add()
-            self.room_key = store.prefill_room
-            self.check_in = store.prefill_check_in
-            self.check_out = dates.add_days(store.prefill_check_in, 1)
-            store.prefill_room = ""
-            store.prefill_check_in = ""
+            if store.prefill_room != "":
+                self.room_key = store.prefill_room
+                self.check_in = store.prefill_check_in
+                self.check_out = (store.prefill_check_out
+                                  if store.prefill_check_out != ""
+                                  else dates.add_days(store.prefill_check_in, 1))
+        store.prefill_open = False
+        store.prefill_room = ""
+        store.prefill_check_in = ""
+        store.prefill_check_out = ""
 
     async def changed(self, event):
         await self.load()
@@ -79,6 +91,14 @@ class ReservationsPage(App):
                 self.rows = rows
                 self.more = len(rows) == self.limit
                 self.room_rows = await workpeg.get_rows(self.rooms_t, limit=300)
+                # Connected site calendars: a booking from one of them comes
+                # in by itself, so the form must not add it a second time.
+                if self.chans_t == "":
+                    chans = await workpeg.get_tables("staysync_channels")
+                    self.chans_t = chans[0]["uuid"] if len(chans) > 0 else ""
+                if self.chans_t != "":
+                    self.channel_rows = await workpeg.get_rows(self.chans_t,
+                                                               limit=300)
                 self.room_options = [
                     {"value": f"{r['id']}",
                      "label": r["data"]["code"] + " · " + r["data"]["name"]}
@@ -161,49 +181,169 @@ class ReservationsPage(App):
         self.name_error = ""
         self.room_error = ""
         self.dates_error = ""
+        self.phone_error = ""
+        self.email_error = ""
+        self.notes_error = ""
+        self.source_error = ""
+        self.today = dates.today()
         self.adding = True
 
     def close(self):
         self.adding = False
 
+    # Typing in a field clears its message; Save checks everything again.
     def set_guest_name(self, value):
         self.guest_name = value
+        self.name_error = ""
 
     def set_guest_phone(self, value):
         self.guest_phone = value
+        self.phone_error = ""
 
     def set_guest_email(self, value):
         self.guest_email = value
+        self.email_error = ""
 
     def set_room_key(self, value):
         self.room_key = value
+        self.room_error = ""
+        self.source_error = ""
 
     def set_check_in(self, value):
         self.check_in = value
+        self.dates_error = ""
         if self.check_out == "" or (value != "" and self.check_out <= value):
             self.check_out = dates.add_days(value, 1)
 
     def set_check_out(self, value):
         self.check_out = value
+        self.dates_error = ""
 
     def set_source(self, value):
         self.source = value
+        self.source_error = ""
 
     def set_notes(self, value):
         self.notes = value
+        self.notes_error = ""
+
+    # ---- Checks: each returns "" or what to fix ------------------------
+    # The same checks are on the Reservation page; keep the two in step.
+
+    def guest_name_problem(self, name):
+        if name == "":
+            return "Enter the guest's name."
+        if len(name) < 2:
+            return "The name needs at least 2 characters."
+        if len(name) > 80:
+            return "Keep the name to 80 characters or fewer."
+        # Any script counts as letters: reject only digits and symbols.
+        not_letters = "0123456789 .,'-_()+/@#!?&*%$:;"
+        found = False
+        for i in range(len(name)):
+            if name[i:i + 1] not in not_letters:
+                found = True
+        if not found:
+            return "A name needs letters, not only numbers or symbols."
+        return ""
+
+    def phone_problem(self, phone):
+        # Optional. Digits, spaces and + ( ) - only; + only at the start;
+        # 7 to 15 digits, as international numbers have.
+        if phone == "":
+            return ""
+        digits = 0
+        for i in range(len(phone)):
+            ch = phone[i:i + 1]
+            if ch in "0123456789":
+                digits += 1
+            elif ch == "+":
+                if i != 0:
+                    return "Put + only at the start, e.g. +250 788 123 456."
+            elif ch not in " ()-":
+                return "Use only numbers, spaces and + ( ) -."
+        if digits < 7:
+            return "The number looks too short."
+        if digits > 15:
+            return "The number looks too long."
+        return ""
+
+    def email_problem(self, email):
+        # Optional. One @, something before it, and a domain with a dot.
+        if email == "":
+            return ""
+        if len(email) > 254:
+            return "The email address is too long."
+        if " " in email:
+            return "An email address has no spaces."
+        at = -1
+        for i in range(len(email)):
+            if email[i:i + 1] == "@":
+                if at != -1:
+                    return "An email address has only one @."
+                at = i
+        if at < 1:
+            return "Enter an address like name@example.com."
+        domain = email[at + 1:]
+        if "." not in domain or domain[0:1] == "." or domain[len(domain) - 1:] == ".":
+            return "Enter an address like name@example.com."
+        return ""
+
+    def source_problem(self):
+        # A booking from a site whose calendar is connected for this room
+        # arrives by itself; adding it here too would hold the room twice.
+        sites = {"airbnb": "Airbnb", "booking_com": "Booking.com",
+                 "expedia": "Expedia", "hotels_com": "Hotels.com",
+                 "vrbo": "Vrbo", "tripadvisor": "Tripadvisor",
+                 "google": "Google"}
+        if self.source not in sites or self.room_key == "":
+            return ""
+        linked = next((c for c in self.channel_rows
+                       if c["data"].get("room_key", "") == self.room_key
+                       and c["data"].get("source", "") == self.source
+                       and c["data"].get("active", True)), None)
+        if linked is None:
+            return ""
+        return ("This room's " + sites[self.source] + " calendar is connected, "
+                "so this booking will arrive by itself at the next sync. "
+                "Adding it here too would book the room twice.")
+
+    def notes_problem(self, notes):
+        if len(notes) > 1000:
+            return "Keep notes to 1,000 characters or fewer."
+        return ""
+
+    def dates_problem(self, check_in, check_out):
+        if check_in == "" or check_out == "":
+            return "Choose both dates."
+        if check_out <= check_in:
+            return "Check-out must be after check-in."
+        if dates.days_between(check_in, check_out) > 365:
+            return "A stay can be at most 365 nights."
+        return ""
+
 
     async def save(self):
         if self.saving or self.needs_setup:
             return
-        self.name_error = "Enter the guest's name." if self.guest_name.strip() == "" else ""
-        self.room_error = "Choose a room." if self.room_key == "" else ""
-        if self.check_in == "" or self.check_out == "":
-            self.dates_error = "Choose both dates."
-        elif self.check_out <= self.check_in:
-            self.dates_error = "Check-out must be after check-in."
+        self.name_error = self.guest_name_problem(self.guest_name.strip())
+        self.phone_error = self.phone_problem(self.guest_phone.strip())
+        self.email_error = self.email_problem(self.guest_email.strip())
+        self.notes_error = self.notes_problem(self.notes.strip())
+        self.source_error = self.source_problem()
+        if self.room_key == "":
+            self.room_error = "Choose a room."
+        elif not any(o["value"] == self.room_key for o in self.room_options):
+            self.room_error = "That room is closed. Choose an open room."
         else:
-            self.dates_error = ""
-        if self.name_error != "" or self.room_error != "" or self.dates_error != "":
+            self.room_error = ""
+        self.dates_error = self.dates_problem(self.check_in, self.check_out)
+        if self.dates_error == "" and self.check_in < dates.today():
+            self.dates_error = "Check-in can't be in the past."
+        if (self.name_error != "" or self.phone_error != ""
+                or self.email_error != "" or self.room_error != ""
+                or self.dates_error != "" or self.notes_error != ""
+                or self.source_error != ""):
             return
         room = next((r for r in self.room_rows
                      if f"{r['id']}" == self.room_key), None)
@@ -388,30 +528,16 @@ class ReservationsPage(App):
                       visible=self.form_error != ""),
             self.name_field(),
             Wrap(
-                Container(Input(TextInput(value=self.guest_phone, type="tel",
-                                          on_change=self.set_guest_phone,
-                                          autocomplete="tel"),
-                                label="Phone", hint="Optional"),
+                Container(self.phone_field(),
                           width=220, style={"@compact": {"width": "100%"}}),
-                Container(Input(TextInput(value=self.guest_email, type="email",
-                                          on_change=self.set_guest_email,
-                                          autocomplete="email"),
-                                label="Email", hint="Optional"),
+                Container(self.email_field(),
                           width=220, style={"@compact": {"width": "100%"}}),
                 spacing=16, run_spacing=16,
             ),
             self.room_field(),
             self.date_fields(),
-            Select(options=[
-                {"value": "phone", "label": "Phone call"},
-                {"value": "walk_in", "label": "Walk-in"},
-                {"value": "whatsapp", "label": "WhatsApp"},
-                {"value": "email", "label": "Email"},
-                {"value": "website", "label": "Own website"},
-            ], value=self.source, on_change=self.set_source,
-                label="How the guest booked"),
-            TextArea(value=self.notes, on_change=self.set_notes, rows=3,
-                     label="Notes", placeholder="Optional"),
+            self.source_field(),
+            self.notes_field(),
             Row(
                 Spacer(),
                 Button("Cancel", variant="outline-gray", on_click=self.close),
@@ -420,6 +546,73 @@ class ReservationsPage(App):
             ),
             gap=16,
         )
+
+    def source_field(self):
+        if self.source_error != "":
+            return Select(options=self.source_options(), value=self.source,
+                          on_change=self.set_source, search=True,
+                          label="How the guest booked",
+                          message=self.source_error, status="error")
+        else:
+            return Select(options=self.source_options(), value=self.source,
+                          on_change=self.set_source, search=True,
+                          label="How the guest booked",
+                          hint="Direct, or one of the booking sites.")
+
+    def source_options(self):
+        return [
+            {"value": "phone", "label": "Phone call"},
+            {"value": "walk_in", "label": "Walk-in"},
+            {"value": "whatsapp", "label": "WhatsApp"},
+            {"value": "email", "label": "Email"},
+            {"value": "website", "label": "Own website"},
+            {"value": "airbnb", "label": "Airbnb"},
+            {"value": "booking_com", "label": "Booking.com"},
+            {"value": "expedia", "label": "Expedia"},
+            {"value": "hotels_com", "label": "Hotels.com"},
+            {"value": "vrbo", "label": "Vrbo"},
+            {"value": "tripadvisor", "label": "Tripadvisor"},
+            {"value": "google", "label": "Google"},
+            {"value": "other", "label": "Other booking site"},
+        ]
+
+    def phone_field(self):
+        if self.phone_error != "":
+            return Input(TextInput(value=self.guest_phone, type="tel",
+                                   on_change=self.set_guest_phone,
+                                   autocomplete="tel"),
+                         label="Phone", message=self.phone_error,
+                         status="error")
+        else:
+            return Input(TextInput(value=self.guest_phone, type="tel",
+                                   on_change=self.set_guest_phone,
+                                   autocomplete="tel",
+                                   placeholder="+250 788 123 456"),
+                         label="Phone", hint="Optional")
+
+    def email_field(self):
+        if self.email_error != "":
+            return Input(TextInput(value=self.guest_email, type="email",
+                                   on_change=self.set_guest_email,
+                                   autocomplete="email"),
+                         label="Email", message=self.email_error,
+                         status="error")
+        else:
+            return Input(TextInput(value=self.guest_email, type="email",
+                                   on_change=self.set_guest_email,
+                                   autocomplete="email"),
+                         label="Email", hint="Optional")
+
+    def notes_field(self):
+        if self.notes_error != "":
+            return Input(TextArea(value=self.notes, on_change=self.set_notes,
+                                  rows=3),
+                         label="Notes", message=self.notes_error,
+                         status="error")
+        else:
+            return Input(TextArea(value=self.notes, on_change=self.set_notes,
+                                  rows=3, placeholder="Optional"),
+                         label="Notes", hint="Up to 1,000 characters.")
 
     def name_field(self):
         if self.name_error != "":
@@ -450,10 +643,10 @@ class ReservationsPage(App):
         if self.dates_error != "":
             return Wrap(
                 Container(DateInput(value=self.check_in, on_change=self.set_check_in,
-                                    label="Check-in", status="error"),
+                                    first_date=self.today, label="Check-in", status="error"),
                           width=220, style={"@compact": {"width": "100%"}}),
                 Container(DateInput(value=self.check_out, on_change=self.set_check_out,
-                                    label="Check-out", status="error",
+                                    first_date=self.today, label="Check-out", status="error",
                                     message=self.dates_error),
                           width=220, style={"@compact": {"width": "100%"}}),
                 spacing=16, run_spacing=16,
@@ -461,10 +654,10 @@ class ReservationsPage(App):
         else:
             return Wrap(
                 Container(DateInput(value=self.check_in, on_change=self.set_check_in,
-                                    label="Check-in"),
+                                    first_date=self.today, label="Check-in"),
                           width=220, style={"@compact": {"width": "100%"}}),
                 Container(DateInput(value=self.check_out, on_change=self.set_check_out,
-                                    label="Check-out",
+                                    first_date=self.today, label="Check-out",
                                     hint="The guest leaves that morning."),
                           width=220, style={"@compact": {"width": "100%"}}),
                 spacing=16, run_spacing=16,
