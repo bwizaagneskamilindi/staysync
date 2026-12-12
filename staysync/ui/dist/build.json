@@ -4,13 +4,13 @@
     "app_name": "Main",
     "chrome_source": "auto",
     "fonts": null,
-    "icons_href": "/icons.css",
-    "icons_ver": "f51a6f3a",
+    "icons_href": "https://cdn.workpeg.com/icons/icons.css",
+    "icons_ver": "0.178.0",
     "peg_namespace": "staysync",
     "uses_chrome": true,
     "uses_icons": true,
     "uses_rtc": false,
-    "ver": "8b553274"
+    "ver": "22182ba6"
   },
   "sdk": "0.178.0"
 }
