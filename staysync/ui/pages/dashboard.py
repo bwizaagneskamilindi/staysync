@@ -722,9 +722,9 @@ class DashboardPage(App):
                                   and self.error == "" and self.room_count > 0)),
                 self.body(),
                 self.reset_panel(),
-                Modal(self.sim_body(), open=self.simulating, on_close=self.close_sim,
+                Modal(Container(self.sim_body(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}), open=self.simulating, on_close=self.close_sim,
                       title="Simulate a booking from a booking site"),
-                Modal(self.reset_confirm(), open=self.confirming_reset,
+                Modal(Container(self.reset_confirm(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}), open=self.confirming_reset,
                       on_close=self.close_reset,
                       title="Reset StaySync tables?"),
                 gap=24,
@@ -840,12 +840,14 @@ class DashboardPage(App):
                 Button("Loading...", disabled=True))
         else:
             return EmptyState(
-                "door", "Add your rooms first",
-                "Each room you rent gets its own calendar on every booking "
-                "site. Or load a demo hotel to see StaySync full of bookings.",
+                "door", "Set up your property",
+                "Add your rooms in a few groups, then connect each one to the "
+                "booking sites you use. Or load a demo hotel to see StaySync "
+                "full of bookings.",
                 Row(
-                    Button("Add rooms", icon="plus",
-                           on_click=lambda: self.go("/rooms")),
+                    Button("Set up your property", icon="arrow-right",
+                           icon_position="right",
+                           on_click=lambda: self.go("/setup")),
                     Button("Load a demo hotel", variant="outline-gray",
                            icon="sparkles", on_click=self.load_demo),
                     gap=8,

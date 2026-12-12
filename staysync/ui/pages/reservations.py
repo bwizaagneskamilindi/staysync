@@ -406,7 +406,7 @@ class ReservationsPage(App):
                                   visible=not self.needs_setup and len(self.rows) > 0
                                   and len(self.room_options) > 0)),
                 self.body(),
-                Modal(self.form(), open=self.adding, on_close=self.close,
+                Modal(Container(self.form(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}), open=self.adding, on_close=self.close,
                       title="New booking"),
                 gap=24,
             ),

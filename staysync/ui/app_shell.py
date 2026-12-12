@@ -62,6 +62,7 @@ class AppShell(Shell):
             ),
             NavSection(
                 "Property",
+                NavItem("Set up", biz_url("/setup"), icon="list-check"),
                 NavItem("Rooms", biz_url("/rooms"), icon="door"),
                 NavItem("Booking sites", biz_url("/channels"),
                         icon="plug-connected"),
@@ -84,5 +85,7 @@ class AppShell(Shell):
             # Theme() cannot set the primary button's hover colour, and
             # Pegment's default is near-white in dark mode, which hides our
             # white button text. Use a darker teal on every page instead.
-            main=Container(Outlet(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, black)"}),
+            # Dialogs and popovers open outside this box, so each page sets
+            # the same value again on its dialog's content.
+            main=Container(Outlet(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}),
         )
