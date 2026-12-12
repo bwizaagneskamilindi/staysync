@@ -10,6 +10,7 @@ from workpeg.ui import (
 from components import EmptyState, ErrorState, LoadingState, Notice, PageHeader
 
 LIMIT = 300
+CHECK_LIMIT = 1000          # rooms read just before a save, to check the number
 
 
 class RoomsPage(App):
@@ -28,6 +29,7 @@ class RoomsPage(App):
     form_error = State("")
     code_error = State("")
     name_error = State("")
+    type_error = State("")
 
     async def on_mount(self):
         store.page_title = "Rooms"
@@ -66,6 +68,7 @@ class RoomsPage(App):
         self.form_error = ""
         self.code_error = ""
         self.name_error = ""
+        self.type_error = ""
         self.editing = True
 
     def open_edit(self, row):
@@ -76,35 +79,99 @@ class RoomsPage(App):
         self.form_error = ""
         self.code_error = ""
         self.name_error = ""
+        self.type_error = ""
         self.editing = True
 
     def close(self):
         self.editing = False
 
+    # Typing in a field clears its message; Save checks everything again.
     def set_code(self, value):
         self.code = value
+        self.code_error = ""
 
     def set_name(self, value):
         self.name = value
+        self.name_error = ""
 
     def set_room_type(self, value):
         self.room_type = value
+        self.type_error = ""
+
+    # ---- Checks: each returns "" or what to fix ------------------------
+
+    def code_key(self, code):
+        # How two room numbers are compared: capitals and hyphens are
+        # ignored, so "A-12", "a12" and "A12" are the same room.
+        low = code.strip().lower()
+        key = ""
+        for i in range(len(low)):
+            if low[i:i + 1] != "-":
+                key = key + low[i:i + 1]
+        return key
+
+    def code_problem(self, code, rows):
+        # Required, and unique across every room of this hotel, open or
+        # closed: a closed room keeps its number and its booking history.
+        if code == "":
+            return "Every room needs a number. Enter it as your staff say it, e.g. 101."
+        if len(code) > 10:
+            return "Keep the room number to 10 characters or fewer."
+        allowed = "abcdefghijklmnopqrstuvwxyz0123456789-"
+        low = code.lower()
+        for i in range(len(low)):
+            if low[i:i + 1] not in allowed:
+                return "Use only letters, numbers and hyphens, e.g. 101 or A-12."
+        if self.code_key(code) == "":
+            return "A room number needs at least one letter or number."
+        key = self.code_key(code)
+        clash = next((r for r in rows if f"{r['id']}" != f"{self.edit_id}"
+                      and self.code_key(r["data"].get("code", "")) == key), None)
+        if clash is not None:
+            if clash["data"].get("active", True):
+                return ("Room " + clash["data"].get("code", "") + " ("
+                        + clash["data"].get("name", "") + ") already has "
+                        "this number. Each room needs its own.")
+            else:
+                return ("Closed room " + clash["data"].get("code", "") + " ("
+                        + clash["data"].get("name", "") + ") still has this "
+                        "number. Reopen it under Rooms instead of adding it again.")
+        return ""
+
+    def name_problem(self, name):
+        if name == "":
+            return "Give the room a name guests will recognise."
+        if len(name) < 2:
+            return "The name needs at least 2 characters."
+        if len(name) > 60:
+            return "Keep the name to 60 characters or fewer."
+        return ""
+
+    def type_problem(self, room_type):
+        if len(room_type) > 40:
+            return "Keep the room type to 40 characters or fewer."
+        return ""
 
     async def save(self):
         if self.saving or self.table == "":
             return
-        self.code_error = "Give the room its number or code." if self.code.strip() == "" else ""
-        self.name_error = "Give the room a name guests will recognise." if self.name.strip() == "" else ""
-        clash = next((r for r in self.rows if r["id"] != self.edit_id
-                      and r["data"].get("code", "").lower() == self.code.strip().lower()),
-                     None)
-        if clash is not None:
-            self.code_error = "Another room already uses this number."
-        if self.code_error != "" or self.name_error != "":
+        self.code_error = self.code_problem(self.code.strip(), self.rows)
+        self.name_error = self.name_problem(self.name.strip())
+        self.type_error = self.type_problem(self.room_type.strip())
+        if (self.code_error != "" or self.name_error != ""
+                or self.type_error != ""):
             return
         self.saving = True
         self.form_error = ""
         try:
+            # Check the number again against the rooms as they are now, so a
+            # room someone else added meanwhile is seen.
+            fresh = await workpeg.get_rows(self.table, limit=CHECK_LIMIT)
+            self.code_error = self.code_problem(self.code.strip(), fresh)
+            if self.code_error != "":
+                self.rows = fresh
+                self.saving = False
+                return
             if self.edit_id == "":
                 top = self.rows[0]["position"] if len(self.rows) > 0 else 0
                 await workpeg.add_row(self.table, {
@@ -231,9 +298,7 @@ class RoomsPage(App):
                       visible=self.form_error != ""),
             self.code_field(),
             self.name_field(),
-            Input(TextInput(value=self.room_type, on_change=self.set_room_type,
-                            placeholder="Double, Twin, Suite..."),
-                  label="Room type", hint="Optional"),
+            self.type_field(),
             Row(
                 Spacer(),
                 Button("Cancel", variant="outline-gray", on_click=self.close),
@@ -252,7 +317,9 @@ class RoomsPage(App):
         else:
             return Input(TextInput(value=self.code, on_change=self.set_code,
                                    autofocus=True),
-                         label="Room number", hint="As your staff say it, e.g. 101.")
+                         label="Room number",
+                         hint="Required, and unique in this hotel. Letters, "
+                              "numbers and hyphens, e.g. 101 or A-12.")
 
     def name_field(self):
         if self.name_error != "":
@@ -262,6 +329,17 @@ class RoomsPage(App):
         else:
             return Input(TextInput(value=self.name, on_change=self.set_name),
                          label="Room name", hint="e.g. Garden view double.")
+
+    def type_field(self):
+        if self.type_error != "":
+            return Input(TextInput(value=self.room_type, on_change=self.set_room_type,
+                                   placeholder="Double, Twin, Suite..."),
+                         label="Room type", message=self.type_error,
+                         status="error")
+        else:
+            return Input(TextInput(value=self.room_type, on_change=self.set_room_type,
+                                   placeholder="Double, Twin, Suite..."),
+                         label="Room type", hint="Optional")
 
     def save_button(self):
         if self.saving:
