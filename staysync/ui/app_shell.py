@@ -19,11 +19,15 @@ class AppShell(Shell):
                         icon="clipboard-list"),
                 NavItem("Calendar", biz_url("/calendar"),
                         icon="calendar-month"),
+            ),
+            NavSection(
+                "Property",
                 NavItem("Rooms", biz_url("/rooms"), icon="door"),
-                NavItem("Integrations", biz_url("/integrations"),
+                NavItem("Booking sites", biz_url("/channels"),
                         icon="plug-connected"),
             ),
-            fixed=NavFixed(NavItem("Home", biz_url("/"), icon="home")),
+            fixed=NavFixed(NavItem("Dashboard", biz_url("/"),
+                                   icon="layout-dashboard")),
             top_nav=Text(store.page_title, weight="semibold"),
             main=Outlet(),
         )

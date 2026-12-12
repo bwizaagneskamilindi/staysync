@@ -1,282 +1,344 @@
-"""PostgreSQL operations; the exclusion constraint is the final arbiter."""
+"""Availability: the one place that decides whether a room is free.
+
+Every booking, from the front desk or from a booking site's calendar, is
+recorded here per business and room. A desk save is refused when it would
+overlap a stay that holds the room. A booking site's booking is never
+refused (it already happened on that site), so an overlap is recorded as a
+``conflict`` and reported to the front desk as a double booking.
+"""
 import hashlib
 import json
+import secrets
+from datetime import date, datetime, timedelta, timezone
 
-from psycopg.rows import dict_row
-
-from .domain import validate_booking
-
-
-class LegacyImportRequired(Exception):
-    """Raised once so the Workpeg hook can supply pre-existing rows."""
+from app import domain
+from app.domain import BookingError, OCCUPYING
 
 
-def lock_channel_booking(cursor, business_id, source, external_booking_id):
-    """Serialize creates and cancellations for one provider booking id."""
-    lock_key = f"{business_id}\x1f{source}\x1f{external_booking_id}"
-    cursor.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-        (lock_key,),
-    )
+class Conflict(Exception):
+    """The room is already held for some of those nights."""
 
 
-def upsert_rooms(cursor, business_id, room_rows):
-    """Keep Workpeg room IDs and activation flags current in the service."""
-    for row in room_rows:
-        data = row.get("data", {})
-        room_id = str(row.get("id", "")).strip()
-        if not room_id:
-            continue
-        cursor.execute(
-            """INSERT INTO rooms (business_id, room_id, code, name, active)
-               VALUES (%s, %s, %s, %s, %s)
-               ON CONFLICT (business_id, room_id) DO UPDATE SET
-                 code = EXCLUDED.code, name = EXCLUDED.name,
-                 active = EXCLUDED.active, updated_at = now()""",
-            (business_id, room_id, data.get("code", ""),
-             data.get("name", ""), data.get("active") is True),
-        )
+def now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def import_workpeg_rows(cursor, business_id, rows):
-    """Import older peg rows once, without overwriting canonical channel data."""
-    for row in rows:
-        data = row.get("data", {})
-        key = str(data.get("reservation_key", "")).strip()
-        if not key:
-            # Keep old rows identifiable even if they predate the key column.
-            key = "legacy-workpeg-row:" + str(row.get("id", "unknown"))
-        booking = validate_booking({
-            "reservation_key": key,
-            "room_id": data.get("room_id"),
-            "check_in": data.get("check_in"),
-            "check_out": data.get("check_out"),
-            "guest_name": data.get("guest_name", ""),
-            "guest_phone": data.get("guest_phone", ""),
-            "source": data.get("source", "other"),
-            "external_booking_id": data.get("external_booking_id", ""),
-            "status": data.get("status", "confirmed"),
-        })
-        cursor.execute(
-            """INSERT INTO reservations
-                 (business_id, reservation_key, room_id, check_in, check_out,
-                  guest_name, guest_phone, source, external_booking_id, status)
-               VALUES (%(business_id)s, %(reservation_key)s, %(room_id)s,
-                       %(check_in)s, %(check_out)s, %(guest_name)s,
-                       %(guest_phone)s, %(source)s, %(external_booking_id)s,
-                       %(status)s)
-               ON CONFLICT (business_id, reservation_key) DO NOTHING""",
-            {"business_id": business_id, **booking},
-        )
-        if booking["status"] == "cancelled" and booking["external_booking_id"]:
-            cursor.execute(
-                """INSERT INTO channel_cancellations
-                     (business_id, source, external_booking_id)
-                   VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""",
-                (business_id, booking["source"], booking["external_booking_id"]),
-            )
+def today_iso():
+    return datetime.now(timezone.utc).date().isoformat()
 
 
-def save_reservation(cursor, business_id, candidate):
-    """Insert or update one canonical booking inside the caller's transaction."""
-    booking = validate_booking(candidate)
-    if booking["external_booking_id"]:
-        lock_channel_booking(
-            cursor, business_id, booking["source"], booking["external_booking_id"]
-        )
-    if booking["status"] == "cancelled":
-        # A UI cancellation may be based on a stale Workpeg mirror. Change
-        # only the status so newer channel dates/contact details stay intact.
-        cursor.execute(
-            """UPDATE reservations SET status = 'cancelled',
-                      updated_at = now(), revision = revision + 1
-               WHERE business_id = %s AND reservation_key = %s
-                 AND status <> 'cancelled'
-               RETURNING id, business_id, reservation_key, room_id, check_in,
-                         check_out, guest_name, guest_phone, source,
-                         external_booking_id, status, revision""",
-            (business_id, booking["reservation_key"]),
-        )
-        row = cursor.fetchone()
-        if row is not None:
-            if booking["external_booking_id"]:
-                cursor.execute(
-                    """INSERT INTO channel_cancellations
-                         (business_id, source, external_booking_id)
-                       VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""",
-                    (business_id, booking["source"], booking["external_booking_id"]),
-                )
-            return row, True
-        cursor.execute(
-            """SELECT id, business_id, reservation_key, room_id, check_in,
-                      check_out, guest_name, guest_phone, source,
-                      external_booking_id, status, revision
-               FROM reservations WHERE business_id = %s AND reservation_key = %s""",
-            (business_id, booking["reservation_key"]),
-        )
-        row = cursor.fetchone()
-        if row is None:
-            raise ValueError("The reservation to cancel could not be found.")
-        return row, False
-    else:
-        if booking["external_booking_id"]:
-            cursor.execute(
-                """SELECT 1 FROM channel_cancellations
-                   WHERE business_id = %s AND source = %s
-                     AND external_booking_id = %s""",
-                (business_id, booking["source"], booking["external_booking_id"]),
-            )
-            if cursor.fetchone() is not None:
-                raise ValueError("This provider booking was already cancelled.")
-        cursor.execute(
-            "SELECT active FROM rooms WHERE business_id = %s AND room_id = %s FOR SHARE",
-            (business_id, booking["room_id"]),
-        )
-        room = cursor.fetchone()
+def _in(values):
+    return "(" + ",".join("?" for _ in values) + ")"
+
+
+# ---- Rooms and channels ------------------------------------------------
+
+def upsert_room(tx, business, room):
+    # Room numbers are kept unique by the Rooms page; a clash here only
+    # makes feed names ambiguous, so it is not refused.
+    code = room["code"].strip()
+    tx.execute(
+        "INSERT INTO rooms (business, room_key, code, name, active, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT (business, room_key) DO UPDATE SET code = excluded.code,"
+        " name = excluded.name, active = excluded.active,"
+        " updated_at = excluded.updated_at",
+        (business, room["room_key"], code, room["name"].strip(),
+         1 if room["active"] else 0, now_iso()))
+
+
+def get_room(tx, business, room_key):
+    return tx.one("SELECT * FROM rooms WHERE business = ? AND room_key = ?",
+                  (business, room_key))
+
+
+def upsert_channel(tx, business, channel):
+    """Record a booking site's calendar link for a room; returns the token
+    of the export feed that site should import."""
+    if get_room(tx, business, channel["room_key"]) is None:
+        raise BookingError("That room is not set up in StaySync yet. "
+                           "Save the room again, then add the channel.")
+    found = tx.one("SELECT feed_token FROM channels WHERE business = ? AND "
+                   "channel_key = ?", (business, channel["channel_key"]))
+    token = found["feed_token"] if found else secrets.token_urlsafe(24)
+    tx.execute(
+        "INSERT INTO channels (business, channel_key, room_key, source,"
+        " import_url, feed_token, active, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT (business, channel_key) DO UPDATE SET"
+        " room_key = excluded.room_key, source = excluded.source,"
+        " import_url = excluded.import_url, active = excluded.active,"
+        " updated_at = excluded.updated_at",
+        (business, channel["channel_key"], channel["room_key"],
+         channel["source"], channel["import_url"], token,
+         1 if channel["active"] else 0, now_iso()))
+    return token
+
+
+def active_channels(tx):
+    return tx.all("SELECT * FROM channels WHERE active = 1 "
+                  "ORDER BY last_sync_at IS NOT NULL, last_sync_at")
+
+
+def record_sync(tx, channel, status, error):
+    """Store the outcome of a sync; returns True when the status changed,
+    so the front desk hears about a broken link once, not every poll."""
+    changed = (channel.get("last_status") != status
+               or (status == "error" and channel.get("last_error") != error))
+    tx.execute("UPDATE channels SET last_sync_at = ?, last_status = ?,"
+               " last_error = ? WHERE business = ? AND channel_key = ?",
+               (now_iso(), status, error, channel["business"],
+                channel["channel_key"]))
+    return changed
+
+
+# ---- Desk bookings -----------------------------------------------------
+
+def _holding(tx, business, room_key, check_in, check_out, exclude_key):
+    return tx.all(
+        "SELECT * FROM reservations WHERE business = ? AND room_key = ?"
+        f" AND status IN {_in(OCCUPYING)} AND check_in < ? AND check_out > ?"
+        " AND reservation_key <> ? ORDER BY check_in",
+        (business, room_key, *OCCUPYING, check_out, check_in, exclude_key))
+
+
+def record(tx, business, res, room=None):
+    """Record a desk booking Workpeg has already saved; returns its status.
+
+    The front desk page checks the room is free before it saves, but two
+    saves can still cross. Nothing is refused here: an overlap is stored
+    as ``conflict`` (and a conflict that no longer overlaps is resolved),
+    and the hook writes that status back so the dashboard flags it."""
+    domain.check_stay(res["check_in"], res["check_out"])
+    if res["status"] not in domain.STATUSES:
+        raise BookingError("Unknown reservation status.")
+    if get_room(tx, business, res["room_key"]) is None:
         if room is None:
-            raise ValueError("That room is not registered in StaySync yet.")
-        if not room["active"]:
-            raise ValueError("That room is inactive and cannot be booked.")
-
-    # PostgreSQL checks the exclusion constraint as part of this write. Two
-    # concurrent requests cannot both claim overlapping dates for one room.
-    cursor.execute(
-        """INSERT INTO reservations
-             (business_id, reservation_key, room_id, check_in, check_out,
-              guest_name, guest_phone, source, external_booking_id, status)
-           VALUES (%(business_id)s, %(reservation_key)s, %(room_id)s,
-                   %(check_in)s, %(check_out)s, %(guest_name)s,
-                   %(guest_phone)s, %(source)s, %(external_booking_id)s,
-                   %(status)s)
-           ON CONFLICT (business_id, reservation_key) DO UPDATE SET
-             room_id = EXCLUDED.room_id, check_in = EXCLUDED.check_in,
-             check_out = EXCLUDED.check_out, guest_name = EXCLUDED.guest_name,
-             guest_phone = EXCLUDED.guest_phone, source = EXCLUDED.source,
-             external_booking_id = EXCLUDED.external_booking_id,
-             status = EXCLUDED.status, updated_at = now(),
-             revision = reservations.revision + 1
-           WHERE (reservations.room_id, reservations.check_in,
-                  reservations.check_out, reservations.guest_name,
-                  reservations.guest_phone, reservations.source,
-                  reservations.external_booking_id, reservations.status)
-             IS DISTINCT FROM
-                 (EXCLUDED.room_id, EXCLUDED.check_in, EXCLUDED.check_out,
-                  EXCLUDED.guest_name, EXCLUDED.guest_phone, EXCLUDED.source,
-                  EXCLUDED.external_booking_id, EXCLUDED.status)
-           RETURNING id, business_id, reservation_key, room_id, check_in,
-                     check_out, guest_name, guest_phone, source,
-                     external_booking_id, status, revision""",
-        {"business_id": business_id, **booking},
-    )
-    row = cursor.fetchone()
-    if row is not None:
-        return row, True
-    # An exact retry made no update. Read back its canonical row and avoid
-    # emitting another mirror event for the same state.
-    cursor.execute(
-        """SELECT id, business_id, reservation_key, room_id, check_in,
-                  check_out, guest_name, guest_phone, source,
-                  external_booking_id, status, revision
-           FROM reservations WHERE business_id = %s AND reservation_key = %s""",
-        (business_id, booking["reservation_key"]),
-    )
-    return cursor.fetchone(), False
+            raise BookingError("That room is not known to StaySync yet.")
+        upsert_room(tx, business, dict(room, room_key=res["room_key"]))
+    tx.lock_room(business, res["room_key"])
+    key = res["reservation_key"]
+    status = res["status"]
+    if status in OCCUPYING:
+        held = _holding(tx, business, res["room_key"], res["check_in"],
+                        res["check_out"], key)
+        status = "conflict" if held else ("confirmed" if status == "conflict" else status)
+    tx.execute(
+        "INSERT INTO reservations (business, reservation_key, room_key,"
+        " check_in, check_out, status, source, channel_key, external_id,"
+        " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT (business, reservation_key) DO UPDATE SET"
+        " room_key = excluded.room_key, check_in = excluded.check_in,"
+        " check_out = excluded.check_out, status = excluded.status,"
+        " updated_at = excluded.updated_at",
+        (business, key, res["room_key"], res["check_in"], res["check_out"],
+         status, res["source"], None, res.get("external_id") or None,
+         now_iso()))
+    return status
 
 
-def enqueue_workpeg_row(cursor, business_id, reservation):
-    """Queue a channel snapshot for the Workpeg table in the same transaction."""
-    row_data = {
-        "reservation_key": reservation["reservation_key"],
-        "room_id": reservation["room_id"],
-        "check_in": reservation["check_in"].isoformat(),
-        "check_out": reservation["check_out"].isoformat(),
-        "guest_name": reservation["guest_name"],
-        "guest_phone": reservation["guest_phone"],
-        "source": reservation["source"],
-        "external_booking_id": reservation["external_booking_id"] or "",
-        "status": reservation["status"],
-    }
-    digest_input = json.dumps(row_data, sort_keys=True, separators=(",", ":"))
-    event_id = hashlib.sha256(
-        f"{business_id}:{reservation['reservation_key']}:{reservation['revision']}:{digest_input}".encode()
-    ).hexdigest()
-    cursor.execute(
-        """INSERT INTO workpeg_outbox (event_id, business_id, row_data)
-           VALUES (%s, %s, %s::jsonb) ON CONFLICT (event_id) DO NOTHING""",
-        (event_id, business_id, digest_input),
-    )
+# ---- Booking-site feeds --------------------------------------------------
+
+BLOCK_WORDS = ("not available", "blocked", "closed", "unavailable")
 
 
-def save_workpeg_snapshot(
-    pool, business_id, rooms, reservations, candidate,
-    legacy_snapshot_complete=False,
-):
-    """Import pre-existing Workpeg rows once, then save new manual bookings."""
-    with pool.connection() as conn:
-        with conn.transaction():
-            with conn.cursor(row_factory=dict_row) as cursor:
-                upsert_rooms(cursor, business_id, rooms)
-                # Serialize first-save imports so parallel receptionists do not
-                # race to bootstrap the same business from Workpeg.
-                cursor.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                    ("legacy-import:" + business_id,),
-                )
-                cursor.execute(
-                    """SELECT legacy_reservations_imported_at
-                       FROM workpeg_business_state WHERE business_id = %s""",
-                    (business_id,),
-                )
-                state = cursor.fetchone()
-                if state is None:
-                    if not legacy_snapshot_complete:
-                        raise LegacyImportRequired()
-                    import_workpeg_rows(cursor, business_id, reservations)
-                    cursor.execute(
-                        """INSERT INTO workpeg_business_state
-                             (business_id, legacy_reservations_imported_at)
-                           VALUES (%s, now())""",
-                        (business_id,),
-                    )
-                row, _ = save_reservation(cursor, business_id, candidate)
-                return row
+def _is_block(summary):
+    """Feeds write a blocked night and a booking alike; only a summary that
+    says 'reserved' is surely a guest's booking."""
+    text = summary.lower()
+    return "reserved" not in text and (not text or any(w in text for w in BLOCK_WORDS))
 
 
-def save_workpeg_rooms(pool, business_id, rooms):
-    """Synchronize a receptionist's room activation edit before it commits."""
-    with pool.connection() as conn:
-        with conn.transaction():
-            with conn.cursor(row_factory=dict_row) as cursor:
-                upsert_rooms(cursor, business_id, rooms)
-                return {"rooms": len(rooms)}
+def _guest_label(event, label):
+    summary = event["summary"]
+    if not summary:
+        return f"{label} booking"
+    if _is_block(summary):
+        return f"Blocked on {label}"
+    if summary.lower() in ("reserved", "reservation", "booked"):
+        return f"{label} guest"
+    return summary[:120]
 
 
-def save_channel_reservation(pool, business_id, candidate):
-    """Store an OTA/webhook event through the same atomic booking constraint."""
-    with pool.connection() as conn:
-        with conn.transaction():
-            with conn.cursor(row_factory=dict_row) as cursor:
-                booking = validate_booking(candidate)
-                if booking["external_booking_id"]:
-                    lock_channel_booking(
-                        cursor, business_id, booking["source"],
-                        booking["external_booking_id"],
-                    )
-                    cursor.execute(
-                        """SELECT 1 FROM channel_cancellations
-                           WHERE business_id = %s AND source = %s
-                             AND external_booking_id = %s""",
-                        (business_id, booking["source"], booking["external_booking_id"]),
-                    )
-                    if cursor.fetchone() is not None:
-                        # Cancellation may arrive before the provider's create
-                        # webhook. Return an ignored terminal state, not a row.
-                        return {
-                            "reservation_key": booking["reservation_key"],
-                            "room_id": booking["room_id"],
-                            "status": "cancelled",
-                        }
-                row, changed = save_reservation(cursor, business_id, candidate)
-                if changed:
-                    enqueue_workpeg_row(cursor, business_id, row)
-                return row
+def _outbox(tx, business, alias, row_id, data):
+    tx.execute(
+        "INSERT INTO outbox (id, business, table_alias, data, created_at,"
+        " attempts) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (id) DO NOTHING",
+        (row_id, business, alias, json.dumps(data, sort_keys=True), now_iso()))
+
+
+def activity(tx, business, kind, message, extra):
+    data = {"kind": kind, "message": message, "happened_at": now_iso()}
+    data.update(extra)
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    _outbox(tx, business, "activity", "act-" + digest[:40], data)
+
+
+def reservation_key(channel, uid):
+    digest = hashlib.sha256(f"{channel['channel_key']}|{uid}".encode()).hexdigest()
+    return f"{channel['source']}:{digest[:24]}"
+
+
+def ingest(tx, channel, events, today=None):
+    """Bring one channel's feed into availability. Returns counts."""
+    today = today or today_iso()
+    business = channel["business"]
+    room = get_room(tx, business, channel["room_key"])
+    if room is None:
+        return {"new": 0, "conflicts": 0, "cancelled": 0, "changed": 0}
+    tx.lock_room(business, channel["room_key"])
+    label = domain.source_label(channel["source"])
+    room_label = f"Room {room['code']}"
+    known = {r["external_id"]: r for r in tx.all(
+        "SELECT * FROM reservations WHERE business = ? AND channel_key = ?",
+        (business, channel["channel_key"]))}
+    ignored = {r["uid"] for r in tx.all(
+        "SELECT uid FROM ignored_uids WHERE business = ? AND channel_key = ?",
+        (business, channel["channel_key"]))}
+    counts = {"new": 0, "conflicts": 0, "cancelled": 0, "changed": 0}
+    seen = set()
+
+    for ev in sorted(events, key=lambda e: e["check_in"]):
+        if ev["cancelled"] or ev["check_out"] <= today:
+            continue
+        uid = ev["uid"]
+        seen.add(uid)
+        if uid in ignored:
+            continue
+        mine = known.get(uid)
+        if mine is not None:
+            if mine["status"] in ("cancelled", "checked_out"):
+                continue               # a closed booking never comes back
+            if (mine["check_in"], mine["check_out"]) != (ev["check_in"], ev["check_out"]):
+                held = _holding(tx, business, room["room_key"], ev["check_in"],
+                                ev["check_out"], mine["reservation_key"])
+                status = "conflict" if held else mine["status"]
+                tx.execute("UPDATE reservations SET check_in = ?, check_out = ?,"
+                           " status = ?, updated_at = ? WHERE business = ? AND"
+                           " reservation_key = ?",
+                           (ev["check_in"], ev["check_out"], status, now_iso(),
+                            business, mine["reservation_key"]))
+                counts["changed"] += 1
+                activity(tx, business, "changed",
+                         f"{label} changed a booking in {room_label} to "
+                         f"{ev['check_in']} – {ev['check_out']}.",
+                         {"reservation_key": mine["reservation_key"],
+                          "room_key": room["room_key"], "source": channel["source"],
+                          "check_in": ev["check_in"], "check_out": ev["check_out"],
+                          "status": status})
+            continue
+
+        held = _holding(tx, business, room["room_key"], ev["check_in"],
+                        ev["check_out"], "")
+        others = [h for h in held if h["channel_key"] != channel["channel_key"]]
+        if (others and _is_block(ev["summary"])
+                and domain.covered(ev["check_in"], ev["check_out"],
+                                   [(h["check_in"], h["check_out"]) for h in others])):
+            # Our own export coming back: the site is showing the nights
+            # StaySync told it to block. Remember it and move on.
+            tx.execute("INSERT INTO ignored_uids (business, channel_key, uid,"
+                       " created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                       (business, channel["channel_key"], uid, now_iso()))
+            continue
+
+        key = reservation_key(channel, uid)
+        status = "conflict" if held else "confirmed"
+        tx.execute(
+            "INSERT INTO reservations (business, reservation_key, room_key,"
+            " check_in, check_out, status, source, channel_key, external_id,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (business, reservation_key) DO NOTHING",
+            (business, key, room["room_key"], ev["check_in"], ev["check_out"],
+             status, channel["source"], channel["channel_key"], uid, now_iso()))
+        _outbox(tx, business, "reservations", "res-" + key, {
+            "reservation_key": key,
+            "room_key": room["room_key"],
+            "room_code": room["code"],
+            "room_name": room["name"],
+            "guest_name": _guest_label(ev, label),
+            "check_in": ev["check_in"],
+            "check_out": ev["check_out"],
+            "source": channel["source"],
+            "external_id": uid,
+            "status": status,
+            "notes": ev["description"],
+        })
+        counts["new"] += 1
+        if held:
+            counts["conflicts"] += 1
+            first = held[0]
+            activity(tx, business, "conflict",
+                     f"Double booking: {label} sold {room_label} for "
+                     f"{ev['check_in']} – {ev['check_out']}, which overlaps a "
+                     f"{domain.source_label(first['source'])} booking.",
+                     {"reservation_key": key, "room_key": room["room_key"],
+                      "source": channel["source"], "check_in": ev["check_in"],
+                      "check_out": ev["check_out"], "status": "conflict"})
+        else:
+            activity(tx, business, "new",
+                     f"New {label} booking in {room_label}: "
+                     f"{ev['check_in']} – {ev['check_out']}.",
+                     {"reservation_key": key, "room_key": room["room_key"],
+                      "source": channel["source"], "check_in": ev["check_in"],
+                      "check_out": ev["check_out"], "status": "confirmed"})
+
+    # A future booking that left the feed was cancelled on that site.
+    for uid, mine in known.items():
+        if (uid not in seen and mine["status"] in OCCUPYING
+                and mine["check_out"] > today):
+            tx.execute("UPDATE reservations SET status = 'cancelled',"
+                       " updated_at = ? WHERE business = ? AND reservation_key = ?",
+                       (now_iso(), business, mine["reservation_key"]))
+            counts["cancelled"] += 1
+            activity(tx, business, "cancelled",
+                     f"{label} cancelled a booking in {room_label} "
+                     f"({mine['check_in']} – {mine['check_out']}).",
+                     {"reservation_key": mine["reservation_key"],
+                      "room_key": room["room_key"], "source": channel["source"],
+                      "check_in": mine["check_in"], "check_out": mine["check_out"],
+                      "status": "cancelled"})
+    return counts
+
+
+def feed(tx, feed_token, today=None):
+    """The busy nights one booking site should block for one room: every
+    stay that holds the room, except the ones that came from that site."""
+    channel = tx.one("SELECT * FROM channels WHERE feed_token = ?", (feed_token,))
+    if channel is None:
+        return None
+    room = get_room(tx, channel["business"], channel["room_key"])
+    if room is None:
+        return None
+    since = (date.fromisoformat(today or today_iso()) - timedelta(days=1)).isoformat()
+    name = f"StaySync {room['code']} for {domain.source_label(channel['source'])}"
+    if not room["active"]:
+        # A closed room is closed everywhere, for the next year.
+        start = date.fromisoformat(today or today_iso())
+        return name, [{"uid": f"closed-{room['room_key']}@staysync",
+                       "check_in": start.isoformat(),
+                       "check_out": (start + timedelta(days=365)).isoformat()}]
+    rows = tx.all(
+        "SELECT reservation_key, check_in, check_out FROM reservations"
+        f" WHERE business = ? AND room_key = ? AND status IN {_in(OCCUPYING)}"
+        " AND check_out >= ? AND (channel_key IS NULL OR channel_key <> ?)"
+        " ORDER BY check_in",
+        (channel["business"], channel["room_key"], *OCCUPYING, since,
+         channel["channel_key"]))
+    return name, [{"uid": f"{r['reservation_key']}@staysync",
+                   "check_in": r["check_in"], "check_out": r["check_out"]}
+                  for r in rows]
+
+
+# ---- Outbox ------------------------------------------------------------
+
+def pending(tx, limit):
+    return tx.all("SELECT * FROM outbox WHERE sent_at IS NULL"
+                  " ORDER BY created_at LIMIT ?", (limit,))
+
+
+def mark_sent(tx, row_id):
+    tx.execute("UPDATE outbox SET sent_at = ? WHERE id = ?", (now_iso(), row_id))
+
+
+def mark_failed(tx, row_id):
+    tx.execute("UPDATE outbox SET attempts = attempts + 1 WHERE id = ?", (row_id,))

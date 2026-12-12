@@ -1,269 +1,137 @@
+"""StaySync's post-save hook: tell the sync service what the front desk saved.
+
+Workpeg has already saved the row when this runs, so nothing here refuses a
+save. (The Reservations page checks a room is free before it saves.)
+
+Rooms        register the room with the service; its key is the row id
+Booking sites register the site's calendar link, and write StaySync's own
+             link for that site back onto the row
+Reservations record the stay with the service; when it overlaps another
+             stay, write status "conflict" back so the dashboard flags it
+Activity     nothing
+
+Rows the service added itself (actor "inbound") are already known to it.
+On a dev install a post-save hook with no listener running is skipped,
+so saves work there without one.
+"""
 from datetime import date
-import hashlib
 
 import requests
 
-from app.sync_client import (
-    LegacyImportRequired, sync_workpeg_reservation, sync_workpeg_rooms,
-)
+from app.service import call
 
 API = "https://api.workpeg.com"
-PAGE_SIZE = 100
+STATUSES = ("confirmed", "checked_in", "checked_out", "cancelled", "conflict")
+CHANNEL_SOURCES = ("airbnb", "booking_com", "expedia", "hotels_com", "vrbo",
+                   "tripadvisor", "google", "other")
 
 
-def parse_stay_date(field_name, value):
-    # Accept only the YYYY-MM-DD format used by the booking form.
-    if not isinstance(value, str) or len(value) != 10:
-        raise ValueError(f"{field_name} must use YYYY-MM-DD format.")
+def which_table(context, payload):
+    table = context.get("table")
+    if isinstance(table, dict):
+        namespace = table.get("namespace") or ""
+        for name in ("rooms", "channels", "reservations", "activity"):
+            if namespace == "staysync_" + name:
+                return name
+    # Some callers give only the table's uuid: tell by the row's shape.
+    if "check_in" in payload:
+        return "reservations"
+    if "import_url" in payload:
+        return "channels"
+    if "kind" in payload and "message" in payload:
+        return "activity"
+    return "rooms"
 
+
+def table_uuid(context):
+    table = context.get("table")
+    if isinstance(table, dict):
+        return table.get("uuid") or ""
+    return table if isinstance(table, str) else ""
+
+
+def write_back(context, row_id, data):
+    """Update the saved row. This runs the hook again; the second run finds
+    nothing to change, so it stops there."""
+    token = context.get("token")
+    business = context.get("business")
+    table = table_uuid(context)
+    if not token or not business or not table:
+        return False
+    response = requests.patch(
+        f"{API}/v1/businesses/{business}/tables/{table}/rows/{row_id}/",
+        json={"data": data}, headers={"Authorization": f"Bearer {token}"},
+        timeout=8)
+    response.raise_for_status()
+    return True
+
+
+def is_day(value):
     try:
-        parsed = date.fromisoformat(value)
+        return isinstance(value, str) and len(value) == 10 and bool(date.fromisoformat(value))
     except ValueError:
-        raise ValueError(f"{field_name} must be a valid date.")
-
-    if parsed.isoformat() != value:
-        raise ValueError(f"{field_name} must use YYYY-MM-DD format.")
-
-    return parsed
+        return False
 
 
-def validate_stay(candidate):
-    # Read both dates and make sure the stay has a positive length.
-    check_in = parse_stay_date("Check-in", candidate.get("check_in"))
-    check_out = parse_stay_date("Check-out", candidate.get("check_out"))
-
-    if check_out <= check_in:
-        raise ValueError("Check-out must be after check-in.")
-
-    # Every reservation must name a room.
-    if not candidate.get("room_id"):
-        raise ValueError("Choose a room before saving the reservation.")
+def sync_room(context, row_id, data):
+    if not data.get("code") or not data.get("name"):
+        return {"skipped": "room has no number or name"}
+    call(context, "/v1/hooks/room", {
+        "room_key": str(row_id), "code": str(data["code"]).strip(),
+        "name": str(data["name"]).strip(), "active": data.get("active") is not False})
+    return {"synced": "room"}
 
 
-def load_table_rows(business_id, table_id, token):
-    # Read a table in pages so older reservations aren't missed.
-    headers = {"Authorization": f"Bearer {token}"}
-    rows = []
-    offset = 0
-
-    while True:
-        response = requests.get(
-            f"{API}/v1/businesses/{business_id}/tables/{table_id}/rows/",
-            headers=headers,
-            params={"limit": PAGE_SIZE, "offset": offset},
-            timeout=5,
-        )
-        response.raise_for_status()
-
-        page = response.json()
-        if not isinstance(page, list):
-            raise RuntimeError("Workpeg returned an unexpected rows response.")
-
-        rows.extend(page)
-
-        # A short page means there are no more rows.
-        if len(page) < PAGE_SIZE:
-            return rows
-
-        offset += PAGE_SIZE
+def sync_channel(context, row_id, data):
+    url = str(data.get("import_url") or "").strip()
+    if (data.get("source") not in CHANNEL_SOURCES or not data.get("room_key")
+            or not url.startswith("https://")):
+        return {"skipped": "channel is incomplete"}
+    reply = call(context, "/v1/hooks/channel", {
+        "channel_key": str(row_id), "room_key": str(data["room_key"]),
+        "source": data["source"], "import_url": url,
+        "active": data.get("active") is not False})
+    export_url = reply.get("export_url", "")
+    if export_url and data.get("export_url") != export_url:
+        write_back(context, row_id, dict(data, export_url=export_url))
+    return {"synced": "channel"}
 
 
-def load_room(business_id, room_id, token):
-    # Find the Rooms table, then read only the selected row instead of loading
-    # the full room list on every reservation save.
-    response = requests.get(
-        f"{API}/v1/businesses/{business_id}/tables/",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"namespace": "rooms"},
-        timeout=5,
-    )
-    response.raise_for_status()
-
-    tables = response.json()
-    if not tables:
-        raise ValueError("The room list has not been set up yet.")
-
-    response = requests.get(
-        f"{API}/v1/businesses/{business_id}/tables/{tables[0]['uuid']}/rows/{room_id}/",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=5,
-    )
-    response.raise_for_status()
-    row = response.json()
-    if not isinstance(row, dict):
-        raise RuntimeError("Workpeg returned an unexpected room response.")
-    return row
-
-
-def find_room(room_rows, room_id):
-    # Match the selected room using its Workpeg row ID.
-    for row in room_rows:
-        if str(row.get("id")) == str(room_id):
-            return row
-
-    return None
-
-
-def find_room_conflict(candidate, reservation_rows):
-    # Convert the submitted stay dates once for the overlap comparisons.
-    check_in = parse_stay_date("Check-in", candidate.get("check_in"))
-    check_out = parse_stay_date("Check-out", candidate.get("check_out"))
-    room_id = candidate.get("room_id")
-    reservation_key = candidate.get("reservation_key")
-
-    for row in reservation_rows:
-        saved = row.get("data", {})
-
-        # Don't compare a reservation with itself when it is edited.
-        if (
-            reservation_key
-            and saved.get("reservation_key") == reservation_key
-        ):
-            continue
-
-        # A different room can't conflict with this stay.
-        if str(saved.get("room_id", "")) != str(room_id):
-            continue
-
-        # Cancelled reservations no longer block the room.
-        if saved.get("status", "confirmed") == "cancelled":
-            continue
-
-        saved_check_in = parse_stay_date(
-            "Saved check-in",
-            saved.get("check_in"),
-        )
-        saved_check_out = parse_stay_date(
-            "Saved check-out",
-            saved.get("check_out"),
-        )
-
-        # Equal checkout and check-in dates allow same-day turnover.
-        overlaps = (
-            check_in < saved_check_out
-            and saved_check_in < check_out
-        )
-
-        if overlaps:
-            return row
-
-    return None
+def sync_reservation(context, row_id, data):
+    status = data.get("status") or "confirmed"
+    if (not data.get("room_key") or status not in STATUSES
+            or not is_day(data.get("check_in")) or not is_day(data.get("check_out"))
+            or data["check_out"] <= data["check_in"]):
+        return {"skipped": "reservation is incomplete"}
+    key = data.get("reservation_key") or f"desk:{row_id}"
+    reply = call(context, "/v1/hooks/reservation", {
+        "reservation_key": key, "room_key": str(data["room_key"]),
+        "room_code": str(data.get("room_code") or ""),
+        "room_name": str(data.get("room_name") or ""),
+        "check_in": data["check_in"], "check_out": data["check_out"],
+        "status": status, "source": data.get("source") or "phone",
+        "external_id": str(data.get("external_id") or "")})
+    recorded = reply.get("status", status)
+    if recorded != status or data.get("reservation_key") != key:
+        write_back(context, row_id, dict(data, status=recorded, reservation_key=key))
+    return {"synced": "reservation", "status": recorded}
 
 
 def main(context, payload):
-    # Only the StaySync service holds the permission key that can add inbound
-    # mirror rows. Their central reservation was already committed before the
-    # service sent it here, and inbound calls intentionally have no user token.
+    if not isinstance(payload, dict):
+        return {}
+    row = context.get("row")
+    if not isinstance(row, dict) or row.get("id") is None:
+        # A pre-save call, from a table set up before StaySync stopped
+        # using one: let the save through unchanged.
+        return payload
     if context.get("actor") == "inbound":
-        validate_stay(payload)
-        if payload.get("status", "confirmed") not in ("pending", "confirmed", "checked_in", "cancelled"):
-            raise ValueError("Unsupported reservation status.")
-        if not payload.get("reservation_key") or not payload.get("source"):
-            raise ValueError("The synced reservation is missing its source or key.")
-        return payload
-
-    # A room activation edit must reach the same availability store before
-    # Workpeg completes the edit. New rooms get their Workpeg row id in the
-    # post-save hook, then are registered in the shared availability store.
-    table = context.get("table")
-    if isinstance(table, dict) and table.get("namespace") == "rooms":
-        saved_row = context.get("row")
-        if isinstance(saved_row, dict) and saved_row.get("id") is not None:
-            # A post-save hook has the real Workpeg row id, which does not
-            # exist during pre-save on a newly added room.
-            business_id = context.get("business")
-            if not business_id:
-                raise RuntimeError("Room availability could not be synchronized.")
-            sync_workpeg_rooms(context, business_id, [{
-                "id": saved_row["id"],
-                "data": payload,
-            }])
-            return payload
-
-        token = context.get("token")
-        business_id = context.get("business")
-        if not token or not business_id or not table.get("uuid"):
-            raise RuntimeError("Room availability could not be synchronized.")
-        rooms = load_table_rows(business_id, table["uuid"], token)
-        matching_rooms = []
-        for row in rooms:
-            if row.get("data", {}).get("code", "") == payload.get("code", ""):
-                matching_rooms.append(row)
-        if len(matching_rooms) > 1:
-            raise ValueError("Room codes must be unique before changing room availability.")
-        if len(matching_rooms) == 1:
-            matching_rooms[0]["data"] = payload
-            # Sync only the room being edited. Sending the whole list could
-            # overwrite a newer activation change to a different room.
-            sync_workpeg_rooms(context, business_id, matching_rooms)
-        return payload
-
-    # This hook needs the short-lived token Workpeg supplies for this save.
-    # Never use WORKPEG_PK here; that is for publishing from your computer.
-    token = context.get("token")
-    business_id = context.get("business")
-    table = context.get("table")
-
-    if not token or not business_id:
-        raise RuntimeError("Availability could not be checked for this save.")
-
-    # Save hooks receive the reservation table object and its UUID.
-    if not isinstance(table, dict) or not table.get("uuid"):
-        raise RuntimeError("Workpeg did not provide the reservations table.")
-
-    # Validate dates and room_id, including when the row is being cancelled.
-    validate_stay(payload)
-
-    # Give a new manual booking a deterministic idempotency key. If Workpeg's
-    # later row write fails and the receptionist retries the exact form, the
-    # central reservation is updated rather than duplicated.
-    if not payload.get("reservation_key"):
-        identity = "|".join([
-            str(business_id),
-            str(payload.get("source", "phone")),
-            str(payload.get("room_id", "")),
-            str(payload.get("check_in", "")),
-            str(payload.get("check_out", "")),
-            str(payload.get("guest_name", "")).strip().casefold(),
-            str(payload.get("guest_phone", "")).strip(),
-        ])
-        payload["reservation_key"] = "manual:" + hashlib.sha256(
-            identity.encode("utf-8")
-        ).hexdigest()
-
-    status = payload.get("status", "confirmed")
-    if status not in ("confirmed", "cancelled"):
-        raise ValueError("Reservation status must be confirmed or cancelled.")
-    is_cancellation = status == "cancelled"
-    rooms = []
-    if not is_cancellation:
-        try:
-            room = load_room(business_id, payload.get("room_id"), token)
-        except requests.RequestException:
-            raise RuntimeError(
-                "The room list could not be checked. Please try saving again."
-            ) from None
-        if str(room.get("id")) != str(payload.get("room_id")):
-            raise ValueError("That room could not be found. Refresh the room list.")
-        if room.get("data", {}).get("active") is not True:
-            raise ValueError("That room is inactive and cannot be booked.")
-        rooms = [room]
-
-    # Existing rows are loaded only when the service asks for the one-time
-    # import. Normal saves send just the selected room and new reservation.
-    try:
-        sync_workpeg_reservation(context, business_id, rooms, [], payload)
-    except LegacyImportRequired:
-        try:
-            legacy_rows = load_table_rows(business_id, table["uuid"], token)
-        except requests.RequestException:
-            raise RuntimeError(
-                "Existing reservations could not be imported. Please try saving again."
-            ) from None
-        sync_workpeg_reservation(
-            context, business_id, rooms, legacy_rows, payload,
-            legacy_snapshot_complete=True,
-        )
-
-    # Workpeg saves the returned data as the reservation row.
-    return payload
+        return {"skipped": "added by the sync service"}
+    table = which_table(context, payload)
+    if table == "rooms":
+        return sync_room(context, row["id"], payload)
+    if table == "channels":
+        return sync_channel(context, row["id"], payload)
+    if table == "reservations":
+        return sync_reservation(context, row["id"], payload)
+    return {"skipped": "nothing to sync"}

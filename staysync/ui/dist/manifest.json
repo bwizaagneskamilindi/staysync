@@ -4,11 +4,12 @@
     {
       "ask": "install",
       "inbound": {
-        "table": "reservations"
+        "table": "*"
       },
       "kind": "inbound",
       "name": "booking_sync",
-      "purpose": "Adds reservations from connected booking sources to the Reservations table."
+      "purpose": "Adds bookings, changes and cancellations from connected booking sites to Reservations and Sync activity."
     }
-  ]
+  ],
+  "summary": "Keeps a property's rooms in step across Airbnb, Booking.com, Expedia and other booking sites, and shows the front desk every booking in one place."
 }
