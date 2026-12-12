@@ -17,6 +17,7 @@ from pages.reservation import ReservationPage
 from pages.calendar import CalendarPage
 from pages.rooms import RoomsPage
 from pages.channels import ChannelsPage
+from pages.setup import SetupPage
 from pages.not_found import NotFoundPage
 
 
@@ -83,6 +84,7 @@ class Main(Router):
             Route("/calendar", CalendarPage),
             Route("/rooms", RoomsPage),
             Route("/channels", ChannelsPage),
+            Route("/setup", SetupPage),
         ]),
     ]
     not_found = NotFoundPage

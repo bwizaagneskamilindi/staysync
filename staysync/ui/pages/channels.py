@@ -207,7 +207,7 @@ class ChannelsPage(App):
                                   visible=not self.needs_setup and len(self.rows) > 0
                                   and len(self.room_options) > 0)),
                 self.body(),
-                Modal(self.dialog(), open=self.adding, on_close=self.close,
+                Modal(Container(self.dialog(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}), open=self.adding, on_close=self.close,
                       title="Connect a booking site"),
                 gap=24,
             ),

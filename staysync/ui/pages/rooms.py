@@ -224,7 +224,7 @@ class RoomsPage(App):
                            Button("Add room", icon="plus", on_click=self.open_add,
                                   visible=not self.needs_setup and len(self.rows) > 0)),
                 self.body(),
-                Modal(self.form(), open=self.editing, on_close=self.close,
+                Modal(Container(self.form(), style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}), open=self.editing, on_close=self.close,
                       title="Room details"),
                 gap=24,
             ),

@@ -454,9 +454,10 @@ class CalendarPage(App):
                 Button(self.range_label, icon="calendar-event",
                        variant="ghost-gray", aria_label="Choose the dates shown: "
                        + self.range_label, on_click=self.open_range),
-                content=CalendarDateRangePicker(
+                content=Container(CalendarDateRangePicker(
                     value=self.range_value, on_change=self.set_range,
                     months=2, label="Dates shown"),
+                    style={"--color-brand-primary-hover": "color-mix(in srgb, var(--color-brand-primary) 82%, var(--color-neutral-900))"}),
                 open=self.range_open, on_close=self.close_range,
             ),
             gap=8, align="center",
