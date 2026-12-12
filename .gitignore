@@ -26,3 +26,5 @@ Thumbs.db
 __pycache__/
 *.py[cod]
 .pytest_cache/
+# Workpeg build output: rebuilt by `workpeg ui build ui/`, never uploaded
+staysync/ui/dist/
