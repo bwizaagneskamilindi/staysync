@@ -302,7 +302,8 @@ def ingest(tx, channel, events, today=None):
 
 def feed(tx, feed_token, today=None):
     """The busy nights one booking site should block for one room: every
-    stay that holds the room, except the ones that came from that site."""
+    stay that holds the room, except the ones that came from that site,
+    whether read from its calendar or entered at the desk as from it."""
     channel = tx.one("SELECT * FROM channels WHERE feed_token = ?", (feed_token,))
     if channel is None:
         return None
@@ -321,9 +322,10 @@ def feed(tx, feed_token, today=None):
         "SELECT reservation_key, check_in, check_out FROM reservations"
         f" WHERE business = ? AND room_key = ? AND status IN {_in(OCCUPYING)}"
         " AND check_out >= ? AND (channel_key IS NULL OR channel_key <> ?)"
+        " AND source <> ?"
         " ORDER BY check_in",
         (channel["business"], channel["room_key"], *OCCUPYING, since,
-         channel["channel_key"]))
+         channel["channel_key"], channel["source"]))
     return name, [{"uid": f"{r['reservation_key']}@staysync",
                    "check_in": r["check_in"], "check_out": r["check_out"]}
                   for r in rows]

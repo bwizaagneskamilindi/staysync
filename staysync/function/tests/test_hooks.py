@@ -77,7 +77,8 @@ def test_inbound_rows_are_left_alone(calls):
 
 def test_room_keyed_by_row_id(calls):
     hook.main(context("rooms", 42), {"code": "101", "name": "Garden", "active": False})
-    assert calls["service"][0][1] == {"room_key": "42", "code": "101",
+    assert calls["service"][0][1] == {"table": "tbl", "row_id": "42",
+                                      "room_key": "42", "code": "101",
                                       "name": "Garden", "active": False}
 
 
@@ -88,3 +89,13 @@ def test_channel_link_written_back_once(calls):
     assert calls["writes"][0][1]["export_url"] == "https://sync.test/ical/tok.ics"
     hook.main(context("channels", 5), calls["writes"][0][1])
     assert len(calls["writes"]) == 1
+
+
+def test_workpeg_ai_save_with_bare_row_id_is_synced(calls):
+    # Workpeg AI's writes may carry flat identifiers: the row as its id and
+    # the table as its uuid.
+    ctx = {"business": "b1", "token": "t", "row": 12, "table": "tbl",
+           "actor": "agent", "vault": {"secret": "wpv_test", "kid": "k1"}}
+    hook.main(ctx, booking())
+    path, body = calls["service"][0]
+    assert path == "/v1/hooks/reservation" and body["reservation_key"] == "desk:12"

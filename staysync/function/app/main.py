@@ -26,6 +26,19 @@ CHANNEL_SOURCES = ("airbnb", "booking_com", "expedia", "hotels_com", "vrbo",
                    "tripadvisor", "google", "other")
 
 
+def saved_row_id(context):
+    """The saved row's id, or None on a pre-save call. An ordinary save
+    gives the row as an object; a Workpeg AI save may give its bare id."""
+    row = context.get("row")
+    if isinstance(row, dict):
+        return row.get("id")
+    if isinstance(row, bool):
+        return None
+    if isinstance(row, int) or (isinstance(row, str) and row.strip()):
+        return row
+    return None
+
+
 def which_table(context, payload):
     table = context.get("table")
     if isinstance(table, dict):
@@ -66,6 +79,13 @@ def write_back(context, row_id, data):
     return True
 
 
+def saved_ref(context, row_id):
+    """Which row was saved. The service reads the row itself from Workpeg
+    with this save's token and records only what Workpeg holds; the other
+    fields sent beside it are for reading the logs."""
+    return {"table": table_uuid(context), "row_id": str(row_id)}
+
+
 def is_day(value):
     try:
         return isinstance(value, str) and len(value) == 10 and bool(date.fromisoformat(value))
@@ -77,6 +97,7 @@ def sync_room(context, row_id, data):
     if not data.get("code") or not data.get("name"):
         return {"skipped": "room has no number or name"}
     call(context, "/v1/hooks/room", {
+        **saved_ref(context, row_id),
         "room_key": str(row_id), "code": str(data["code"]).strip(),
         "name": str(data["name"]).strip(), "active": data.get("active") is not False})
     return {"synced": "room"}
@@ -88,6 +109,7 @@ def sync_channel(context, row_id, data):
             or not url.startswith("https://")):
         return {"skipped": "channel is incomplete"}
     reply = call(context, "/v1/hooks/channel", {
+        **saved_ref(context, row_id),
         "channel_key": str(row_id), "room_key": str(data["room_key"]),
         "source": data["source"], "import_url": url,
         "active": data.get("active") is not False})
@@ -105,6 +127,7 @@ def sync_reservation(context, row_id, data):
         return {"skipped": "reservation is incomplete"}
     key = data.get("reservation_key") or f"desk:{row_id}"
     reply = call(context, "/v1/hooks/reservation", {
+        **saved_ref(context, row_id),
         "reservation_key": key, "room_key": str(data["room_key"]),
         "room_code": str(data.get("room_code") or ""),
         "room_name": str(data.get("room_name") or ""),
@@ -120,8 +143,8 @@ def sync_reservation(context, row_id, data):
 def main(context, payload):
     if not isinstance(payload, dict):
         return {}
-    row = context.get("row")
-    if not isinstance(row, dict) or row.get("id") is None:
+    row_id = saved_row_id(context)
+    if row_id is None:
         # A pre-save call, from a table set up before StaySync stopped
         # using one: let the save through unchanged.
         return payload
@@ -129,9 +152,9 @@ def main(context, payload):
         return {"skipped": "added by the sync service"}
     table = which_table(context, payload)
     if table == "rooms":
-        return sync_room(context, row["id"], payload)
+        return sync_room(context, row_id, payload)
     if table == "channels":
-        return sync_channel(context, row["id"], payload)
+        return sync_channel(context, row_id, payload)
     if table == "reservations":
-        return sync_reservation(context, row["id"], payload)
+        return sync_reservation(context, row_id, payload)
     return {"skipped": "nothing to sync"}
